@@ -13,6 +13,7 @@ pub struct Report {
     pub end: i64,
     pub generated_at: i64,
     pub samples: usize,
+    pub excerpts: HashMap<String, String>,
     pub groups: Vec<Group>,
     pub regular: Vec<Cadence>,
 }
@@ -28,6 +29,7 @@ pub struct Group {
 pub struct Cadence {
     pub kind: String,
     pub actor: String,
+    pub targets: Vec<String>,
     pub times: Vec<i64>,
     pub median_ms: i64,
     pub regular_percent: usize,
@@ -45,12 +47,14 @@ impl Report {
         for (i, a) in actors.iter().enumerate() {
             let mut seen = HashSet::new();
             let mut times = vec![];
+            let mut targets = vec![];
             for (us, target) in &a.events {
                 if !seen.insert(target) {
                     continue;
                 }
                 let ms = us / 1000;
                 times.push(ms);
+                targets.push(target);
                 by_target.entry(target).or_default().push((i, ms));
             }
             if times.len() >= 30 && times.last().unwrap() - times[0] >= 300_000 {
@@ -66,6 +70,7 @@ impl Report {
                     self.regular.push(Cadence {
                         kind: kind.into(),
                         actor: a.actor.clone(),
+                        targets: targets.into_iter().cloned().collect(),
                         distinct: seen.len(),
                         times,
                         median_ms: mid,
@@ -175,6 +180,7 @@ impl Storage {
             end,
             generated_at: Utc::now().timestamp(),
             samples: 0,
+            excerpts: HashMap::new(),
             groups: vec![],
             regular: vec![],
         };
@@ -204,6 +210,34 @@ impl Storage {
             .regular
             .sort_by_key(|c| std::cmp::Reverse((c.regular_percent, c.distinct)));
         report.regular.truncate(40);
+        // Read one bounded batch from the archive. A missing post should
+        // never trigger a remote lookup or a write from the dashboard.
+        let mut uris = HashSet::new();
+        for group in report.groups.iter().filter(|g| g.kind == "repost") {
+            uris.extend(group.targets.iter().take(8).cloned());
+        }
+        for entry in report.regular.iter().filter(|a| a.kind == "repost") {
+            uris.extend(entry.targets.iter().take(3).cloned());
+        }
+        if !uris.is_empty() {
+            #[derive(Row, Deserialize)]
+            struct Excerpt {
+                uri: String,
+                body: String,
+            }
+            let query = client
+                .clone()
+                .with_option("max_execution_time", "3")
+                .with_option("max_threads", "1");
+            let rows=query.query("SELECT at_uri AS uri, substringUTF8(argMax(text,time_us),1,280) AS body
+                FROM events PREWHERE toDate(timestamp) BETWEEN toDate(toDateTime(?, 'UTC')) AND toDate(toDateTime(?, 'UTC'))
+                AND at_uri IN ? GROUP BY at_uri HAVING argMax(operation,time_us)!='delete' AND body!=''")
+                .bind(report.start-86400).bind(end).bind(uris.into_iter().collect::<Vec<_>>()).fetch_all::<Excerpt>().await;
+            match rows {
+                Ok(rows) => report.excerpts = rows.into_iter().map(|e| (e.uri, e.body)).collect(),
+                Err(error) => tracing::warn!(%error,"Post excerpts unavailable"),
+            }
+        }
         Ok(report)
     }
 }
@@ -225,6 +259,7 @@ mod tests {
             end: 0,
             generated_at: 0,
             samples: 0,
+            excerpts: HashMap::new(),
             groups: vec![],
             regular: vec![],
         }
@@ -238,6 +273,8 @@ mod tests {
         assert_eq!(r.groups[0].targets.len(), 40);
         assert_eq!(r.groups[0].median_spread_ms, 2000);
         assert_eq!(r.regular[0].regular_percent, 100);
+        assert_eq!(r.regular[0].targets.len(), r.regular[0].times.len());
+        assert_eq!(r.regular[0].targets[12], "target12");
     }
     #[test]
     fn duplicates_and_popular_targets_are_not_network_evidence() {
