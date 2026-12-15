@@ -4,7 +4,7 @@ use bsky_observatory::{
     config::Config,
     storage::{
         Storage,
-        follow_resolution::{Cursor, RepairState},
+        follow_resolution::{Cursor, FollowTotals, RepairState},
     },
 };
 use clap::Parser;
@@ -27,23 +27,59 @@ async fn main() -> Result<()> {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
     let days = storage.follow_seed_days().await?;
-    let mut ticks = 0u64;
-    let mut totals = (0, 0);
+    let mut retry_after = 0;
     loop {
-        let result:Result<usize>=async {
-            if state.live.time_us==0 {state.live=Cursor{time_us:chrono::Utc::now().timestamp_micros()-600_000_000,event_id:String::new()};}
-            let (cursor,live)=storage.repair_follow_batch(&state.live).await?;state.live=cursor;
+        let result: Result<usize> = async {
+            if state.live.time_us == 0 {
+                state.live = Cursor {
+                    time_us: chrono::Utc::now().timestamp_micros() - 600_000_000,
+                    event_id: String::new(),
+                };
+            }
+            let (cursor, live) = storage.repair_follow_batch(&state.live).await?;
+            state.live = cursor;
             // Seed newest retained days first; the MVs capture every new insert.
-            if let Some(day)=days.iter().find(|day|!state.seeded.contains(*day)) {
-                storage.seed_follow_day(day).await?;state.seeded.insert(day.clone());
+            if let Some(day) = days.iter().find(|day| !state.seeded.contains(*day)) {
+                storage.seed_follow_day(day).await?;
+                state.seeded.insert(day.clone());
                 tracing::info!(%day,"Indexed retained follow records");
             }
-            let (cursor,history)=storage.repair_follow_batch(&state.history).await?;state.history=cursor;
-            storage.save_snapshot("follow-resolution:cursor",&serde_json::to_string(&state)?).await?;
-            if ticks.is_multiple_of(30){totals=storage.follow_resolution_totals().await?;}
-            storage.save_snapshot("follow-resolution:status",&serde_json::json!({"updated_at":chrono::Utc::now().timestamp(),"seed_remaining_days":days.len()-state.seeded.len().min(days.len()),"indexed_deletions":totals.0,"attributed":totals.1,"unattributed":totals.0.saturating_sub(totals.1),"losses_complete":false,"status":"running"}).to_string()).await?;
-            Ok(live+history)
-        }.await;
+            let (cursor, history) = storage.repair_follow_batch(&state.history).await?;
+            state.history = cursor;
+            let now = chrono::Utc::now().timestamp();
+            if now >= retry_after && !state.totals.is_some_and(|t| t.fresh(now)) {
+                match storage.follow_resolution_totals().await {
+                    Ok((indexed, attributed)) => {
+                        state.totals = Some(FollowTotals {
+                            indexed,
+                            attributed,
+                            measured_at: now,
+                        });
+                    }
+                    Err(error) => {
+                        retry_after = now + 60;
+                        tracing::warn!(%error, "Keeping last successful attribution counts");
+                    }
+                }
+            }
+            storage
+                .save_snapshot("follow-resolution:cursor", &serde_json::to_string(&state)?)
+                .await?;
+            if let Some(totals) = state.totals {
+                let status = serde_json::json!({
+                    "updated_at": now, "totals_measured_at": totals.measured_at,
+                    "seed_remaining_days": days.len().saturating_sub(state.seeded.len()),
+                    "indexed_deletions": totals.indexed, "attributed": totals.attributed,
+                    "unattributed": totals.indexed.saturating_sub(totals.attributed),
+                    "losses_complete": false, "status": "running"
+                });
+                storage
+                    .save_snapshot("follow-resolution:status", &status.to_string())
+                    .await?;
+            }
+            Ok(live + history)
+        }
+        .await;
         match result {
             Ok(repaired) => {
                 std::fs::write(
@@ -58,7 +94,6 @@ async fn main() -> Result<()> {
                 tracing::warn!(%error,"Follow attribution will retry; original events unchanged")
             }
         }
-        ticks += 1;
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
 }

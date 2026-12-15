@@ -199,6 +199,13 @@ Production Compose runs five application services:
 - `identity`: persistent display-handle cache, event updates and rate-limited
   resolution of missing handles. No published host port.
 
+The collector parses each envelope once and archives the original bytes. Event
+inserts flush at 10,000 rows or two seconds by default, whichever comes first.
+Existing installations can set `CLICKHOUSE_BATCH_SIZE=10000` in their Compose
+environment and pass the same variable to `deploy/update-service.mjs` when
+replacing the ingester. Without an explicit override the helper preserves the
+running configuration. Reconnects trigger at most one retention pass per hour.
+
 The collector allows 20 seconds for a Jetstream handshake and 60 seconds
 between data frames while waiting on the socket. On disconnect it drains the
 archive queue and checkpoints before reconnecting from the saved cursor.

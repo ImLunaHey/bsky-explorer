@@ -22,6 +22,17 @@ const suffix = Date.now();
 const stagingName = `${name}-prepared-${suffix}`;
 const rollbackName = `${name}-previous-${suffix}`;
 const env = [...old.Config.Env];
+// Keep existing overrides unless an operator chooses a new collector batch size.
+if (service === 'ingester' && process.env.CLICKHOUSE_BATCH_SIZE) {
+  const size = process.env.CLICKHOUSE_BATCH_SIZE;
+  if (!/^[1-9]\d*$/.test(size) || !Number.isSafeInteger(Number(size))) {
+    throw Error('CLICKHOUSE_BATCH_SIZE must be a positive integer');
+  }
+  const index = env.findIndex(value => value.startsWith('CLICKHOUSE_BATCH_SIZE='));
+  const setting = 'CLICKHOUSE_BATCH_SIZE=' + size;
+  if (index >= 0) env[index] = setting;
+  else env.push(setting);
+}
 // Safe, explicit opt-in when migrating an existing API to the new service.
 if (service === 'api' && process.env.IDENTITY_SERVICE_URL) {
   const url = new URL(process.env.IDENTITY_SERVICE_URL);

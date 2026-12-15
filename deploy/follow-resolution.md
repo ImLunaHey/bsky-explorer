@@ -30,3 +30,19 @@ unaltered; repaired counts are exposed through account history/follow analytics.
 
 Attributed losses are always a partial lower bound, not a complete unfollow count.
 Zero does not establish no losses; partial balance is not actual follower growth.
+
+### Completion lookups and counts
+
+Migration 012 adds a projection ordered by deletion time and event ID. It
+rebuilds the projection during deduplicating merges. On an existing deployment,
+apply the migration to the observatory database, then run the following once
+to index historical parts. Allow extra disk and merge capacity during this step.
+
+```sql
+ALTER TABLE unfollow_resolutions MATERIALIZE PROJECTION completion_by_time;
+```
+
+The worker checkpoints exact distinct counts with its cursors for 15 minutes.
+The status snapshot records the count sample time in `totals_measured_at`
+(Unix seconds). If a refresh fails, the worker retries after a minute and
+continues repair with the previous counts. Use `updated_at` for worker progress.

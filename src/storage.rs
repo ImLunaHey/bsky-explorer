@@ -528,6 +528,7 @@ impl Storage {
             include_str!("../migrations/009_explorer_performance.sql"),
             include_str!("../migrations/010_profile_history.sql"),
             include_str!("../migrations/011_follow_resolution.sql"),
+            include_str!("../migrations/012_follow_completion_time.sql"),
         ]
         .join("\n")
         .split(';')

@@ -39,6 +39,10 @@ pub struct IdentityRecord {
 /// commits and are emitted when a DID's validated handle changes.
 pub fn parse_identity_event(raw: &[u8]) -> Result<Option<IdentityRecord>> {
     let value: Value = serde_json::from_slice(raw).context("invalid Jetstream JSON")?;
+    identity_from_value(&value)
+}
+
+pub(crate) fn identity_from_value(value: &Value) -> Result<Option<IdentityRecord>> {
     if value.get("kind").and_then(Value::as_str) != Some("identity") {
         return Ok(None);
     }

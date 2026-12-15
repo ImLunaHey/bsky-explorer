@@ -28,6 +28,21 @@ pub struct RepairState {
     pub live: Cursor,
     pub history: Cursor,
     pub seeded: HashSet<String>,
+    #[serde(default)]
+    pub totals: Option<FollowTotals>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct FollowTotals {
+    pub indexed: u64,
+    pub attributed: u64,
+    pub measured_at: i64,
+}
+
+impl FollowTotals {
+    pub fn fresh(&self, now: i64) -> bool {
+        (0..900).contains(&now.saturating_sub(self.measured_at))
+    }
 }
 #[derive(Row, Serialize)]
 struct Correction {
@@ -122,8 +137,13 @@ impl Storage {
         };
         let done: HashSet<String> = client
             .query(
-                "SELECT event_id FROM unfollow_resolutions WHERE event_id IN ? GROUP BY event_id",
+                "SELECT event_id FROM unfollow_resolutions
+                 WHERE time_us BETWEEN ? AND ? AND event_id IN ? GROUP BY event_id",
             )
+            // Deletions are ordered by time. The time projection reads a
+            // contiguous slice while the ID check still disambiguates ties.
+            .bind(rows[0].time_us)
+            .bind(last.time_us)
             .bind(rows.iter().map(|r| r.event_id.clone()).collect::<Vec<_>>())
             .fetch_all::<String>()
             .await?
@@ -213,6 +233,20 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_cursors_load_and_totals_expire() {
+        let state: RepairState = serde_json::from_str(r#"{"live":{"time_us":1,"event_id":"a"},"history":{"time_us":2,"event_id":"b"},"seeded":[]}"#).unwrap();
+        assert!(state.totals.is_none());
+        let totals = FollowTotals {
+            indexed: 3,
+            attributed: 1,
+            measured_at: 1000,
+        };
+        assert!(totals.fresh(1899));
+        assert!(!totals.fresh(1900));
+        assert!(!totals.fresh(999));
+    }
+
     #[tokio::test]
     #[ignore = "requires isolated CLICKHOUSE_TEST_URL"]
     async fn repairs_retained_and_live_deletes_idempotently() {
@@ -239,10 +273,14 @@ mod tests {
         // A historical pair predates the materialized views; a second pair is live.
         for phase in 0..2 {
             if phase == 1 {
-                for sql in include_str!("../../migrations/011_follow_resolution.sql")
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                for sql in [
+                    include_str!("../../migrations/011_follow_resolution.sql"),
+                    include_str!("../../migrations/012_follow_completion_time.sql"),
+                ]
+                .join("\n")
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 {
                     storage.client.query(sql).execute().await.unwrap();
                 }
