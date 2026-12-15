@@ -11,6 +11,7 @@ pub mod discovery;
 pub mod follow_resolution;
 pub mod investigations;
 pub mod music;
+pub mod networks;
 pub mod overview;
 pub mod profile_history;
 pub mod snapshots;

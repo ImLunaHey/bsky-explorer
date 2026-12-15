@@ -182,6 +182,12 @@ async fn main() -> Result<()> {
     };
     let listener = tokio::net::TcpListener::bind(&cfg.listen_addr).await?;
     tokio::spawn(api::sample_system_history(state.clone()));
+    if cfg.service_role != "ingester" {
+        tokio::spawn(bsky_observatory::storage::networks::refresh(
+            storage.clone(),
+            cfg.data_dir.clone(),
+        ));
+    }
     if runs_workers {
         tokio::spawn(bsky_observatory::ingest::run(
             cfg, storage, analysis, metrics, identities,

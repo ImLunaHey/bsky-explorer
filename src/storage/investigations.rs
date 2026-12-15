@@ -231,8 +231,8 @@ impl Storage {
                 .with_option("max_threads", "1");
             let rows=query.query("SELECT at_uri AS uri, substringUTF8(argMax(text,time_us),1,280) AS body
                 FROM events PREWHERE toDate(timestamp) BETWEEN toDate(toDateTime(?, 'UTC')) AND toDate(toDateTime(?, 'UTC'))
-                AND at_uri IN ? GROUP BY at_uri HAVING argMax(operation,time_us)!='delete' AND body!=''")
-                .bind(report.start-86400).bind(end).bind(uris.into_iter().collect::<Vec<_>>()).fetch_all::<Excerpt>().await;
+                AND kind IN ('post','reply','quote','delete') AND actor_did IN ? AND at_uri IN ? GROUP BY at_uri HAVING argMax(operation,time_us)!='delete' AND body!=''")
+                .bind(report.start-86400).bind(end).bind(uris.iter().filter_map(|u|u.split('/').nth(2)).collect::<Vec<_>>()).bind(uris.into_iter().collect::<Vec<_>>()).fetch_all::<Excerpt>().await;
             match rows {
                 Ok(rows) => report.excerpts = rows.into_iter().map(|e| (e.uri, e.body)).collect(),
                 Err(error) => tracing::warn!(%error,"Post excerpts unavailable"),
