@@ -34,6 +34,7 @@ import { LiveUpdates } from "./live";
 const CollectionsPage = lazy(() => import('./CollectionsPage').then(m => ({ default: m.CollectionsPage })));
 const MusicPage = lazy(() => import('./MusicPage').then(m => ({ default: m.MusicPage })));
 const MusicDetailPage = lazy(() => import('./MusicPage').then(m => ({ default: m.MusicDetailPage })));
+const InvestigationPage = lazy(() => import('./InvestigationPage'));
 const DiscoverPage = lazy(() => import('./DiscoverPage').then(m => ({ default: m.DiscoverPage })));
 const AppsPage = lazy(() => import('./AppsPage').then(m => ({ default: m.AppsPage })));
 const StoryPage = lazy(() => import('./StoryPage').then(m => ({ default: m.StoryPage })));
@@ -83,6 +84,7 @@ const bytes = (value?: number) => {
   }
   return `${x.toLocaleString(undefined, { maximumFractionDigits: i ? 2 : 0 })} ${units[i]}`;
 };
+const change = (value?: number | null) => value == null ? 'Measuring…' : (value < 0 ? '−' : value > 0 ? '+' : '') + bytes(Math.abs(value));
 const duration = (seconds?: number) =>
   seconds == null
     ? "—"
@@ -1238,28 +1240,26 @@ function SystemView({
     <div className="grid gap-5 lg:grid-cols-3">
       <Panel
         title="Storage footprint"
-        caption="Binary units; measured from live disk usage"
+        caption="Archive and active ClickHouse parts"
       >
         <dl className="space-y-3 text-sm">
           <Row k="Raw event archive" v={bytes(storage?.raw_archive_bytes)} />
           <Row k="ClickHouse" v={bytes(storage?.clickhouse_bytes)} />
-          <Row k="Derived detections" v={bytes(storage?.derived_bytes)} />
+          <Row k="Of which detections" v={bytes(storage?.derived_bytes)} />
           <Row
-            k="Used / allocation"
+            k="Used / configured budget"
             v={`${bytes(storage?.used_footprint_bytes)} / ${bytes(storage?.storage_budget_bytes)}`}
           />
-          <Row
-            k="Allocation remaining"
-            v={bytes(storage?.remaining_allocation_bytes)}
-          />
-          <Row k="Daily growth" v={bytes(storage?.bytes_ingested_per_day)} />
-          <Row
-            k="Allocation runway"
-            v={runway(storage?.allocation_runway_days)}
-          />
-          <Row k="Array runway" v={runway(storage?.physical_runway_days)} />
-          <Row k="Limiting factor" v={limitLabel(storage)} />
+          <Row k="Free on shared array" v={bytes(storage?.physical_available_bytes)} />
+          <Row k="Service change · 24h" v={change(storage?.net_change_24h)} />
+          <Row k="Array change · 24h" v={change(storage?.array_change_24h)} />
+          {storage?.growth_status === "ready" && <Row k="Array runway" v={storage.physical_runway_days == null ? "No net growth" : runway(storage.physical_runway_days)} />}
         </dl>
+        <div className="mt-4 space-y-2 border-t border-line pt-3 text-xs leading-relaxed text-dim">
+          {storage && storage.remaining_allocation_bytes > storage.physical_available_bytes && <p className="text-cyan">The configured budget exceeds available disk space. Other services and snapshots also use this array.</p>}
+          <p>{storage?.growth_status === "ready" ? "Runway uses the last 24 hours of net change in array free space." : storage?.growth_status === "stale" ? "Capacity samples are stale. Forecast paused." : "Forecast paused until 24 hours of continuous live collection. Replay speed can temporarily inflate disk growth."}</p>
+        </div>
+
       </Panel>
       <Panel
         title="Storage array & runtime"
@@ -1358,6 +1358,7 @@ function SystemView({
 }
 
 export type AppRoute =
+  | { view: "investigations" | "networks" | "automation" }
   | { view: "discover" | "apps" | "advanced" | "admin" }
   | { view: "explore"; topic: string }
   | { view: "app"; appId: string }
@@ -1399,7 +1400,7 @@ export default function App({ route }: { route: AppRoute }) {
     detections = route.view === "anomalies",
     systemPage = route.view === "system";
   const rates = useApi<Rates>("rates", "/api/stats", network);
-  const advanced = ['network','collections','record','advanced','admin','diagnostics','system','backfills','backfill','identities','identity','crawl','anomalies','cluster','communities','community','firehose','firehose-images'].includes(route.view);
+  const advanced = ['investigations','networks','automation','network','collections','record','advanced','admin','diagnostics','system','backfills','backfill','identities','identity','crawl','anomalies','cluster','communities','community','firehose','firehose-images'].includes(route.view);
   const ingestion = useApi<{ connected: boolean; lag_ms: number }>("ingestion", "/api/ingestion", advanced, 15000);
   const urls = useApi<[string, number][]>(
     "urls",
@@ -1469,7 +1470,7 @@ export default function App({ route }: { route: AppRoute }) {
                 ATProto Explorer
               </p>
               <p className="hidden text-[10px] uppercase tracking-[.16em] text-dim sm:block">
-                Discover the open social web
+                Bluesky network observatory
               </p>
             </div>
           </Link>
@@ -1487,6 +1488,7 @@ export default function App({ route }: { route: AppRoute }) {
       <main className="mx-auto min-w-0 max-w-[1600px] px-4 pb-6 sm:px-6">
         <ExplorerNavigation view={route.view}/>
         <Suspense fallback={<PageSkeleton view={route.view}/>}>
+        {(route.view === 'investigations' || route.view === 'networks' || route.view === 'automation') && <InvestigationPage mode={route.view} />}
         {route.view === 'discover' && <DiscoverPage />}
         {route.view === 'explore' && <DiscoverPage key={route.topic} topic={route.topic} />}
         {route.view === 'apps' && <AppsPage />}
@@ -1544,7 +1546,7 @@ export default function App({ route }: { route: AppRoute }) {
                 </div>
                 <div className="mt-5 space-y-2">
                   <Row
-                    k="Used / allocation"
+                    k="Used / configured budget"
                     v={`${bytes(storage.data?.used_footprint_bytes)} / ${bytes(storage.data?.storage_budget_bytes)}`}
                   />
                   <Row
@@ -1557,8 +1559,8 @@ export default function App({ route }: { route: AppRoute }) {
                     v={bytes(storage.data?.clickhouse_bytes)}
                   />
                   <Row
-                    k="Growth / day"
-                    v={bytes(storage.data?.bytes_ingested_per_day)}
+                    k="Service change · 24h"
+                    v={change(storage.data?.net_change_24h)}
                   />
                   <Row
                     k="Projected runway"

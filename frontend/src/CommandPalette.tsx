@@ -3,10 +3,13 @@ import { useNavigate } from "@tanstack/react-router";
 import { Search } from "lucide-react";
 
 const destinations = [
-  { label: "Network", hint: "Network statistics, trends and activity charts", to: "/network" },
+  { label: "Investigations", hint: "Repeated shared activity", to: "/" },
+  { label: "Networks", hint: "Account connections and shared targets", to: "/networks" },
+  { label: "Automation", hint: "Regular action intervals", to: "/automation" },
+  { label: "Network statistics", hint: "Network statistics, trends and activity charts", to: "/network" },
   { label: "Collections", hint: "Explore app schemas and retained records", to: "/collections" },
   { label: "Music charts", hint: "Most played songs, artists and albums", to: "/music" },
-  { label: "Discover", hint: "Fresh writing, music and discoveries", to: "/" },
+  { label: "Discover", hint: "Fresh writing, music and discoveries", to: "/discover" },
   { label: "Explore", hint: "Music, writing, films and events", to: "/explore" },
   { label: "Apps", hint: "Find your next app on the open web", to: "/apps" },
   { label: "Advanced explorer", hint: "Schemas, network activity and research", to: "/advanced" },

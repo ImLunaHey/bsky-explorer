@@ -6,7 +6,10 @@ import { profileSearch, profileTab } from './profileLocation'
 
 const rootRoute=createRootRoute()
 const musicRoute=createRoute({getParentRoute:()=>rootRoute,path:'/music',component:()=> <App route={{view:'music'}}/>})
-const indexRoute=createRoute({getParentRoute:()=>rootRoute,path:'/',component:()=> <App route={{view:'discover'}}/>})
+const indexRoute=createRoute({getParentRoute:()=>rootRoute,path:'/',component:()=> <App route={{view:'investigations'}}/>})
+const networksRoute=createRoute({getParentRoute:()=>rootRoute,path:'/networks',component:()=> <App route={{view:'networks'}}/>})
+const automationRoute=createRoute({getParentRoute:()=>rootRoute,path:'/automation',component:()=> <App route={{view:'automation'}}/>})
+const discoverRoute=createRoute({getParentRoute:()=>rootRoute,path:'/discover',component:()=> <App route={{view:'discover'}}/>})
 const networkRoute=createRoute({getParentRoute:()=>rootRoute,path:'/network',component:()=> <App route={{view:'network'}}/>})
 const exploreRoute=createRoute({getParentRoute:()=>rootRoute,path:'/explore',validateSearch:(search:Record<string,unknown>)=>({topic:typeof search.topic==='string' && ['music','writing','films','events','bookmarks','streams','games'].includes(search.topic)?search.topic:''}),component:ExploreRoute})
 const appsRoute=createRoute({getParentRoute:()=>rootRoute,path:'/apps',component:()=> <App route={{view:'apps'}}/>})
@@ -52,7 +55,7 @@ function IdentityRoute(){const {jobId}=identityRoute.useParams();return <App rou
 function CrawlRoute(){const {crawlId}=crawlRoute.useParams();return <App route={{view:'crawl',crawlId}}/>}
 function CommunityRoute(){const {communityId}=communityRoute.useParams();return <App route={{view:'community',communityId}}/>}
 
-const routeTree=rootRoute.addChildren([indexRoute,networkRoute,exploreRoute,appsRoute,appRoute,storyRoute,musicDetailRoute,advancedRoute,adminRoute,musicRoute,collectionsRoute,firehoseRoute,firehoseImagesRoute,searchRoute,coverageRoute,communitiesRoute,communityRoute,backfillsRoute,backfillRoute,crawlRoute,identitiesRoute,identityRoute,detectionsRoute,systemRoute,diagnosticsRoute,accountRoute,accountSectionRoute,recordRoute,clusterRoute,trendRoute])
+const routeTree=rootRoute.addChildren([indexRoute,networksRoute,automationRoute,discoverRoute,networkRoute,exploreRoute,appsRoute,appRoute,storyRoute,musicDetailRoute,advancedRoute,adminRoute,musicRoute,collectionsRoute,firehoseRoute,firehoseImagesRoute,searchRoute,coverageRoute,communitiesRoute,communityRoute,backfillsRoute,backfillRoute,crawlRoute,identitiesRoute,identityRoute,detectionsRoute,systemRoute,diagnosticsRoute,accountRoute,accountSectionRoute,recordRoute,clusterRoute,trendRoute])
 export const router=createRouter({routeTree,defaultPreload:'intent'})
 
 declare module '@tanstack/react-router' { interface Register { router: typeof router } }

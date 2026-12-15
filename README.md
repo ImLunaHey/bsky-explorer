@@ -4,7 +4,7 @@ A single-machine Rust + ClickHouse observatory for public ATProto activity. It c
 
 ## Run on the storage array
 
-Compose bind-mounts every durable byte under `/mnt/storage/bsky-observatory`. On this host the array has about 3.5 TB available, but the current account cannot create its application directory. Run once as an administrator:
+Compose bind-mounts every durable byte under `/mnt/storage/bsky-observatory`. For a new deployment, create the application directories once as an administrator.
 
 ```bash
 sudo install -d -o "$USER" -g "$(id -gn)" /mnt/storage/bsky-observatory/{archive,clickhouse}
@@ -18,14 +18,29 @@ Open <http://localhost:3000>. Prometheus metrics are at `/metrics`; JSON endpoin
 
 ### Discovery and network analytics
 
-The compact top navigation links directly to **Network, People & search, Discover, Music,
-Apps, Collections, Live activity, and Research tools**. On small screens it folds
-into a compact menu. Profiles and analytics share a centered, 1,600px maximum
-workspace with no sidebar. Black/charcoal surfaces, neutral borders, square controls,
-and restrained chart colours keep the interface compact and consistent.
+The home page lists leads from the latest six hours of archived activity. The
+window ends at the last complete minute of the archive cursor. During replay
+these times may be well behind wall time. The API caches results for ten minutes.
 
-- `/` shows actual selections of music, writing, films, upcoming events, saved links,
-  stream announcements and game activity. Small/empty sections do not become empty dashboards.
+- `/` compares repeated follows and reposts. Groups of 3–8 accounts acted on
+  at least five common targets within two minutes per target. The timeline and
+  slider show the individual actions. Groups with a member acting on the whole
+  set in less than five seconds appear last as possible bulk actions.
+- `/networks` connects members to shared targets. Selecting a member highlights
+  their actions. A line does not imply a relationship between two members.
+- `/automation` shows regular intervals across at least 30 distinct targets
+  spanning five minutes or more. At least half the intervals must be within 10%
+  of the median, which must be at least a second.
+- `/system` shows collection health, physical capacity and storage trends.
+
+`GET /api/investigations` screens up to 2,500 active accounts per type with at
+least eight actions, using their first 256 records and one action per target.
+The group screen skips targets shared by over 16 sampled accounts and considers
+up to 500 pairs per type. Popularity, scheduling tools and starter packs can
+explain matches. This sample cannot establish automation or common ownership.
+
+- `/discover` shows music, writing, films, upcoming events, saved links,
+  stream announcements and game activity.
 - `/explore?topic=writing` (also music, films, events, bookmarks, streams, games)
   lets visitors follow an interest, with readable cards and author links.
 - `/apps` is a curated guide with official destinations, examples and descriptions.
@@ -45,7 +60,7 @@ and restrained chart colours keep the interface compact and consistent.
 - Search includes matches from current discovery selections and weekly music picks,
   alongside existing people/post search; it does not claim to index every song or article.
 
-`/network` restores network statistics as a main destination. `/advanced` groups
+`/network` retains the previous network statistics view. `/advanced` groups
 research tools, experimental connection graphs and investigations. `/admin` groups operational tools.
 **This is navigation separation, not authentication.** Existing administrative APIs
 retain their current access model; do not expose this installation publicly without
@@ -273,7 +288,16 @@ git ls-files
 `.gitleaksignore` contains one reviewed historical false positive: a SQL upsert
 field assignment, not an API credential. Do not add real secrets to that allowlist.
 
-The observatory allocation defaults to 25 TiB. Change `STORAGE_BUDGET_TIB`, or set `STORAGE_BUDGET_BYTES` for an exact override. This logical budget is reported separately from filesystem capacity; runway projections show both and identify whichever limit arrives first at the currently measured daily growth rate.
+The logical allocation defaults to 25 TiB. Set `STORAGE_BUDGET_TIB` or use
+`STORAGE_BUDGET_BYTES` for an exact override. This is a reporting budget and
+does not reserve space. Physical free space is shared with other workloads.
+
+The API saves a rolling history of capacity samples in ClickHouse every five
+minutes. The service delta tracks active ClickHouse parts and archive bytes.
+The array delta tracks changes in filesystem free space, including other
+workloads. Runway and projected rates are null until a full day of recent live
+samples is available, without gaps longer than 15 minutes. Replay, an old cursor
+or a missing sample pauses the forecast. Nonpositive growth has no finite runway.
 
 Before replacing a running container, verify that its `/data/archive` mount and
 the intended host archive directory refer to the same filesystem and current
@@ -297,7 +321,7 @@ cargo run --bin replay -- --archive-dir /mnt/storage/bsky-observatory/archive \
   --since-time-us 1789060000000000 --until-time-us 1789063600000000 --write
 ```
 
-ClickHouse uses monthly `MergeTree` partitions, time/kind/actor ordering, Zstd text/evidence/record compression, arrays for URLs/domains, and skip indexes. Raw records and normalized rows default to 30 and 365 day retention respectively. Generic record JSON is compact, valid JSON bounded to 64 KiB per event; nested ATProto blob values, legacy blob values, data URIs, and inline byte fields are stripped before serialization. Deletes remain queryable by DID, collection, rkey, AT URI, operation, and observation timestamp without inventing record content.
+ClickHouse uses monthly `MergeTree` partitions, time/kind/actor ordering, Zstd text/evidence/record compression, arrays for URLs/domains, and skip indexes. Raw segments follow `ARCHIVE_RETENTION_DAYS` (zero disables pruning). Migration 005 removes automatic expiry from normalized events and identity history. Generic record JSON is compact, valid JSON bounded to 64 KiB per event; nested ATProto blob values, legacy blob values, data URIs, and inline byte fields are stripped before serialization. Deletes remain queryable by DID, collection, rkey, AT URI, operation, and observation timestamp without inventing record content.
 
 ## API
 

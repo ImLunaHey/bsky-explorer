@@ -6,6 +6,9 @@ export function AdvancedPage({admin=false}:{admin?:boolean}) {
     {to:'/backfills',name:'History collection',description:'Manage collection jobs and inspect their progress.'},
     {to:'/identities',name:'Identity resolution',description:'Monitor the queue that turns account IDs into readable profiles.'},
   ] as const : [
+    {to:'/discover',name:'Discover',description:'Browse posts, stories and music.'},
+    {to:'/apps',name:'Apps',description:'Explore applications built on AT Protocol.'},
+    {to:'/music',name:'Music',description:'Open the music charts.'},
     {to:'/network',name:'Network activity',description:'Explore measured activity and trends in the retained dataset.'},
     {to:'/collections',name:'Collections & records',description:'Browse schemas and inspect the underlying public records.'},
     {to:'/firehose',name:'Live record stream',description:'Watch incoming repository events. Useful for developers, not a curated feed.'},
