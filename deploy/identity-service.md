@@ -12,8 +12,8 @@ development only.
 - Jetstream identity events with a handle populate/update mappings. An omitted
   handle does not erase a mapping; explicit invalid handles do.
   The current upstream often omits handles. Such events neither fill nor refresh
-  a mapping under this policy. Legacy empty `jetstream` cache rows are discarded
-  as unknown during migration; original ClickHouse history remains intact.
+  a mapping under this policy. Legacy empty `jetstream` cache rows are treated
+  as unknown on lookup. This avoids scanning the whole cache at startup.
 - The ingester writes observations to ClickHouse independently. An insertion-time
   ordered materialized feed lets the service consume them every two seconds,
   including after downtime. Checkpoints and a one-minute replay overlap are
@@ -23,6 +23,8 @@ development only.
 - Only absent mappings are queued. Known mappings cancel pending jobs, and worker
   completions are lease-guarded. Negative upstream results cool down for 24 hours;
   repeated visible requests do not bypass the cooldown.
+- Discovery pauses at 5,000 queued, running, or retrying jobs. It reads only
+  active entries from the status index and stops at that threshold.
 - Visible accounts get priority. Every fifth worker batch prioritises background
   work. One worker batches up to 25 actors with a shared request budget (default
   two requests/second) and service-wide Retry-After backoff.

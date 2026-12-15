@@ -251,9 +251,8 @@ async fn discover(
     identities: &IdentityService,
     queue: &IdentityQueue,
 ) -> Result<()> {
-    let summary = queue.summary();
     // Bound discovery ahead of consumption, reserving room for visible users.
-    if summary.queued + summary.retrying + summary.running >= 5000 {
+    if queue.backlog_at_least(5000)? {
         return Ok(());
     }
     let dids = storage
