@@ -53,6 +53,11 @@ impl Archive {
         // Jetstream messages are already JSON. Keeping them verbatim is both smaller and
         // makes replay independent of this application's current normalization schema.
         serde_json::from_slice::<serde_json::Value>(raw).context("archive payload is not JSON")?;
+        self.append_validated(time_us, raw)
+    }
+
+    /// The collector has already decoded this exact payload to extract its timestamp.
+    pub(crate) fn append_validated(&mut self, time_us: i64, raw: &[u8]) -> Result<bool> {
         self.writer.write_all(raw)?;
         self.writer.write_all(b"\n")?;
         self.bytes += raw.len() as u64 + 1;

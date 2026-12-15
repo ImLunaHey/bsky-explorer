@@ -34,9 +34,8 @@ use tower_http::{
 };
 #[derive(Clone)]
 pub struct GrowthBaseline {
-    pub archive_bytes: Arc<OnceLock<u64>>,
+    pub estimate: Arc<parking_lot::RwLock<Option<crate::growth::Estimate>>>,
     pub measured_at: Instant,
-    pub bytes: u64,
 }
 #[derive(Clone)]
 pub struct AppState {
@@ -61,27 +60,17 @@ pub fn router(s: AppState) -> Router {
     let frontend = ServeDir::new(&s.web_dist_dir).not_found_service(ServeFile::new(index.clone()));
     Router::new()
         .route_service("/", spa())
-        .route_service("/firehose", spa())
-        .route_service("/detections", spa())
         .route_service("/system", spa())
-        .route_service("/coverage", spa())
-        .route_service("/search", spa())
-        .route_service("/backfills", spa())
-        .route_service("/backfills/{id}", spa())
-        .route_service("/crawls/{id}", spa())
-        .route_service("/communities", spa())
-        .route_service("/communities/{id}", spa())
-        .route_service("/identities", spa())
-        .route_service("/identities/{id}", spa())
-        .route_service("/accounts/{did}", spa())
-        .route_service("/records/{uri}", spa())
-        .route_service("/clusters/{cluster_id}", spa())
-        .route_service("/trends/{dimension}", spa())
         .route("/healthz", get(health))
         .route("/readyz", get(ready))
         .route("/metrics", get(metrics))
         .route("/api/stats", get(stats))
         .route("/api/overview", get(overview))
+        .route("/api/investigations", get(investigations))
+        .route(
+            "/api/networks",
+            get(|| async { Json(crate::storage::networks::history().await) }),
+        )
         .route("/api/ingestion", get(ingestion))
         .route("/api/search", get(search))
         .route("/api/backfills", get(backfills).post(enqueue_backfill))
@@ -170,7 +159,6 @@ fn ingester_route(path: &str) -> bool {
             | "/api/clusters"
             | "/api/system"
             | "/api/system/history"
-            | "/api/storage"
     )
 }
 
@@ -2720,13 +2708,17 @@ async fn identity_queue_detail(
 
 #[derive(Serialize)]
 struct StorageStats {
+    growth_status: &'static str,
+    net_change_24h: Option<i64>,
+    array_change_24h: Option<i64>,
+    sampled_at: Option<i64>,
     raw_archive_bytes: u64,
     clickhouse_bytes: u64,
     derived_bytes: u64,
-    bytes_ingested_per_hour: f64,
-    bytes_ingested_per_day: f64,
-    projected_monthly_bytes: f64,
-    projected_yearly_bytes: f64,
+    bytes_ingested_per_hour: Option<f64>,
+    bytes_ingested_per_day: Option<f64>,
+    projected_monthly_bytes: Option<f64>,
+    projected_yearly_bytes: Option<f64>,
     storage_budget_bytes: u64,
     used_footprint_bytes: u64,
     remaining_allocation_bytes: u64,
@@ -2739,6 +2731,44 @@ struct StorageStats {
     physical_runway_years: Option<f64>,
     limiting_factor: &'static str,
 }
+async fn investigations(
+    State(s): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Coalesce concurrent requests, and keep the last good result during a refresh.
+    static REPORT: tokio::sync::Mutex<Option<(Instant, serde_json::Value)>> =
+        tokio::sync::Mutex::const_new(None);
+    let mut cache = REPORT.lock().await;
+    if let Some((at, value)) = &*cache
+        && at.elapsed() < Duration::from_secs(600)
+    {
+        return Ok(Json(value.clone()));
+    }
+    let cursor = crate::archive::Archive::cursor(&s.archive_dir).ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Waiting for archive checkpoint".to_owned(),
+    ))?;
+    let end = (cursor / 60_000_000) * 60;
+    match s.storage.investigations(end).await {
+        Ok(report) => {
+            let value = serde_json::to_value(report).map_err(|e| internal_error(e.into()))?;
+            *cache = Some((Instant::now(), value.clone()));
+            Ok(Json(value))
+        }
+        Err(e) => {
+            tracing::warn!(error=%e,"investigation refresh failed");
+            if let Some((_, value)) = &*cache {
+                let mut stale = value.clone();
+                stale["stale"] = true.into();
+                return Ok(Json(stale));
+            }
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Investigation unavailable".to_owned(),
+            ))
+        }
+    }
+}
+
 fn runway_days(remaining_bytes: u64, daily_growth: f64) -> Option<f64> {
     (daily_growth > 0.0 && daily_growth.is_finite()).then(|| remaining_bytes as f64 / daily_growth)
 }
@@ -2794,40 +2824,50 @@ async fn storage(State(s): State<AppState>) -> Json<StorageStats> {
     let ch = s.storage.bytes().await.unwrap_or(0);
     let derived = s.storage.table_bytes(Some("detections")).await.unwrap_or(0);
     s.metrics.clickhouse_bytes.set(ch as i64);
-    let elapsed_hours = s.growth_baseline.measured_at.elapsed().as_secs_f64() / 3600.0;
     let current = raw.saturating_add(ch);
-    let hourly = if elapsed_hours > 0.0 {
-        current.saturating_sub(
-            s.growth_baseline.bytes.saturating_add(
-                s.growth_baseline
-                    .archive_bytes
-                    .get()
-                    .copied()
-                    .unwrap_or(raw),
-            ),
-        ) as f64
-            / elapsed_hours
+    let estimate = s
+        .growth_baseline
+        .estimate
+        .read()
+        .clone()
+        .unwrap_or_default();
+    let status = if estimate.at == 0 {
+        "measuring"
+    } else if chrono::Utc::now().timestamp() - estimate.at > 900 {
+        "stale"
     } else {
-        0.0
+        estimate.status
     };
-    let daily = hourly * 24.0;
+    let daily = estimate
+        .change
+        .filter(|_| status == "ready")
+        .map(|n| n.max(0) as f64);
+    let pool_daily = estimate
+        .pool_change
+        .filter(|_| status == "ready")
+        .map(|n| n as f64);
     let remaining_allocation = s.storage_budget_bytes.saturating_sub(current);
     let physical_available = fs2::available_space(&s.archive_dir).unwrap_or(0);
-    let allocation_days = runway_days(remaining_allocation, daily);
-    let physical_days = runway_days(physical_available, daily);
+    let allocation_days = daily.and_then(|n| runway_days(remaining_allocation, n));
+    let physical_days = pool_daily.and_then(|n| runway_days(physical_available, n));
     let limiting_factor = match (allocation_days, physical_days) {
         (Some(allocation), Some(physical)) if allocation <= physical => "observatory_allocation",
-        (Some(_), Some(_)) => "physical_array",
+        (_, Some(_)) => "physical_array",
+        (Some(_), None) => "observatory_allocation",
         _ => "growth_unavailable",
     };
     Json(StorageStats {
         raw_archive_bytes: raw,
         clickhouse_bytes: ch,
         derived_bytes: derived,
-        bytes_ingested_per_hour: hourly,
+        growth_status: status,
+        net_change_24h: estimate.change,
+        array_change_24h: estimate.pool_change,
+        sampled_at: (estimate.at > 0).then_some(estimate.at),
+        bytes_ingested_per_hour: daily.map(|n| n / 24.),
         bytes_ingested_per_day: daily,
-        projected_monthly_bytes: daily * 30.0,
-        projected_yearly_bytes: daily * 365.0,
+        projected_monthly_bytes: daily.map(|n| n * 30.),
+        projected_yearly_bytes: daily.map(|n| n * 365.),
         storage_budget_bytes: s.storage_budget_bytes,
         used_footprint_bytes: current,
         remaining_allocation_bytes: remaining_allocation,
@@ -3126,6 +3166,7 @@ mod tests {
             "/api/accounts/did:plc:test",
             "/api/overview",
             "/api/coverage",
+            "/api/storage",
             "/api/search",
             "/api/records",
             "/api/backfills",

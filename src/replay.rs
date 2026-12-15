@@ -1,5 +1,5 @@
 use crate::model::NormalizedEvent;
-use crate::normalize::{jetstream_time_us, parse_jetstream};
+use crate::normalize::{envelope_time_us, normalize_commit};
 use anyhow::{Context, Result, bail};
 use std::{
     fs::{self, File},
@@ -50,7 +50,9 @@ pub fn visit_archive(
                 continue;
             }
             stats.raw_events += 1;
-            let time_us = jetstream_time_us(&raw)
+            let value = serde_json::from_slice(&raw)
+                .with_context(|| format!("decode {} line {}", path.display(), line_index + 1))?;
+            let time_us = envelope_time_us(&value)
                 .with_context(|| format!("parse {} line {}", path.display(), line_index + 1))?;
             if bounds.since_time_us.is_some_and(|since| time_us < since)
                 || bounds.until_time_us.is_some_and(|until| time_us > until)
@@ -58,7 +60,7 @@ pub fn visit_archive(
                 stats.outside_time_range += 1;
                 continue;
             }
-            match parse_jetstream(&raw)
+            match normalize_commit(&value)
                 .with_context(|| format!("normalize {} line {}", path.display(), line_index + 1))?
             {
                 Some(event) => {

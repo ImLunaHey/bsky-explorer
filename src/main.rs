@@ -138,7 +138,9 @@ async fn main() -> Result<()> {
         ));
     }
     // Keep directory walks off the writer, HTTP requests and startup path.
-    let archive_baseline = std::sync::Arc::new(std::sync::OnceLock::new());
+    let archive_baseline = std::sync::Arc::new(parking_lot::RwLock::new(None));
+    let sampler = storage.clone();
+    let sample_capacity = cfg.service_role != "ingester";
     let initial_size = archive_baseline.clone();
     let archive_dir = cfg.data_dir.clone();
     let gauge = metrics.archive_bytes.clone();
@@ -147,8 +149,14 @@ async fn main() -> Result<()> {
             let dir = archive_dir.clone();
             match tokio::task::spawn_blocking(move || Archive::total_size(dir)).await {
                 Ok(bytes) => {
-                    initial_size.get_or_init(|| bytes);
                     gauge.set(bytes as i64);
+                    if sample_capacity {
+                        match bsky_observatory::growth::observe(&sampler, &archive_dir, bytes).await
+                        {
+                            Ok(value) => *initial_size.write() = Some(value),
+                            Err(error) => tracing::warn!(%error, "capacity observation failed"),
+                        }
+                    }
                 }
                 Err(error) => tracing::warn!(%error, "archive size scan failed"),
             }
@@ -164,8 +172,7 @@ async fn main() -> Result<()> {
         web_dist_dir: cfg.web_dist_dir.clone(),
         growth_baseline: GrowthBaseline {
             measured_at: std::time::Instant::now(),
-            archive_bytes: archive_baseline,
-            bytes: storage.bytes().await.unwrap_or(0),
+            estimate: archive_baseline,
         },
         storage_budget_bytes: cfg.effective_storage_budget_bytes(),
         system_history: Default::default(),
@@ -175,6 +182,12 @@ async fn main() -> Result<()> {
     };
     let listener = tokio::net::TcpListener::bind(&cfg.listen_addr).await?;
     tokio::spawn(api::sample_system_history(state.clone()));
+    if cfg.service_role != "ingester" {
+        tokio::spawn(bsky_observatory::storage::networks::refresh(
+            storage.clone(),
+            cfg.data_dir.clone(),
+        ));
+    }
     if runs_workers {
         tokio::spawn(bsky_observatory::ingest::run(
             cfg, storage, analysis, metrics, identities,

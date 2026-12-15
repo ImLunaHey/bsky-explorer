@@ -153,6 +153,10 @@ pub fn hamming(a: u64, b: u64) -> u32 {
 /// of the record types currently understood by the normalizer.
 pub fn jetstream_time_us(raw: &[u8]) -> Result<i64> {
     let v: Value = serde_json::from_slice(raw).context("invalid Jetstream JSON")?;
+    envelope_time_us(&v)
+}
+
+pub(crate) fn envelope_time_us(v: &Value) -> Result<i64> {
     v.get("time_us")
         .and_then(Value::as_i64)
         .context("Jetstream event has no integer time_us")
@@ -160,6 +164,10 @@ pub fn jetstream_time_us(raw: &[u8]) -> Result<i64> {
 
 pub fn parse_jetstream(raw: &[u8]) -> Result<Option<NormalizedEvent>> {
     let v: Value = serde_json::from_slice(raw).context("invalid Jetstream JSON")?;
+    normalize_commit(&v)
+}
+
+pub(crate) fn normalize_commit(v: &Value) -> Result<Option<NormalizedEvent>> {
     if v.get("kind").and_then(Value::as_str) != Some("commit") {
         return Ok(None);
     }

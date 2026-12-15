@@ -4,6 +4,7 @@ pub mod archive;
 pub mod backfill;
 pub mod community;
 pub mod config;
+pub mod growth;
 pub mod identity;
 pub mod identity_queue;
 pub mod identity_server;

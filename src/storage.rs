@@ -9,7 +9,9 @@ use clickhouse::{Client, Row};
 use serde::{Deserialize, Serialize};
 pub mod discovery;
 pub mod follow_resolution;
+pub mod investigations;
 pub mod music;
+pub mod networks;
 pub mod overview;
 pub mod profile_history;
 pub mod snapshots;
@@ -528,6 +530,7 @@ impl Storage {
             include_str!("../migrations/009_explorer_performance.sql"),
             include_str!("../migrations/010_profile_history.sql"),
             include_str!("../migrations/011_follow_resolution.sql"),
+            include_str!("../migrations/012_follow_completion_time.sql"),
         ]
         .join("\n")
         .split(';')

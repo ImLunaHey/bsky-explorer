@@ -2,9 +2,9 @@ use crate::{
     analysis::Analyzer,
     archive::Archive,
     config::Config,
-    identity::{IdentityService, parse_identity_event},
+    identity::{IdentityService, identity_from_value},
     metrics::Metrics,
-    normalize::{jetstream_time_us, parse_jetstream},
+    normalize::{envelope_time_us, normalize_commit},
     storage::Storage,
 };
 use anyhow::{Context, Result};
@@ -53,9 +53,13 @@ pub async fn run(
             url.push_str(if url.contains('?') { "&" } else { "?" });
             url.push_str(&format!("cursor={cursor}"));
         }
-        match consume(&url, &cfg, &tx, &storage, &analysis, &metrics, &identities).await {
-            Ok(()) => tracing::warn!("Jetstream closed"),
-            Err(e) => tracing::error!(error=%e,"Jetstream disconnected"),
+        let started = std::time::Instant::now();
+        let result = consume(&url, &cfg, &tx, &storage, &analysis, &metrics, &identities).await;
+        let elapsed_secs = started.elapsed().as_secs();
+        let lag_ms = metrics.jetstream_lag_milliseconds.get();
+        match result {
+            Ok(()) => tracing::warn!(elapsed_secs, lag_ms, "Jetstream closed"),
+            Err(e) => tracing::warn!(error=%e, elapsed_secs, lag_ms, "Jetstream disconnected"),
         };
         metrics.connected.set(0);
         sleep(std::time::Duration::from_secs(2)).await;
@@ -96,14 +100,16 @@ async fn consume(
     metrics.connected.set(1);
     // Preserve the configured retention pass on connect, without making
     // the writer wait for directory I/O or stacking scans on reconnect.
-    static PRUNE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    static PRUNE: tokio::sync::Mutex<Option<std::time::Instant>> =
+        tokio::sync::Mutex::const_new(None);
     if cfg.archive_retention_days > 0
-        && let Ok(permit) = PRUNE.try_acquire()
+        && let Ok(mut last) = PRUNE.try_lock()
+        && last.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600))
     {
         let dir = cfg.data_dir.clone();
         let days = cfg.archive_retention_days;
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            *last = Some(std::time::Instant::now());
             if let Err(error) = Archive::prune(dir, days) {
                 tracing::warn!(%error, "archive retention pass failed");
             }
@@ -117,7 +123,7 @@ async fn consume(
     let archive_task = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut archive = Archive::open(&archive_dir, segment_mib)?;
         while let Some((time_us, raw)) = archive_rx.blocking_recv() {
-            if archive.append(time_us, &raw)? {
+            if archive.append_validated(time_us, &raw)? {
                 checkpoints.record_checkpoint();
             }
         }
@@ -130,7 +136,14 @@ async fn consume(
         while let Some(raw) = next_payload(&mut read, Duration::from_secs(60)).await? {
             // Archive every valid Jetstream JSON message before interpretation. This keeps
             // unknown event kinds replayable as support is added in future versions.
-            let time_us = match jetstream_time_us(&raw) {
+            let envelope = match serde_json::from_slice::<serde_json::Value>(&raw) {
+                Ok(value) => value,
+                Err(error) => {
+                    tracing::warn!(%error, "invalid Jetstream JSON");
+                    continue;
+                }
+            };
+            let time_us = match envelope_time_us(&envelope) {
                 Ok(t) => t,
                 Err(e) => {
                     tracing::warn!(error=%e, "bad Jetstream envelope");
@@ -138,10 +151,10 @@ async fn consume(
                 }
             };
             archive_tx
-                .send((time_us, raw.clone()))
+                .send((time_us, raw))
                 .await
                 .context("archive worker stopped")?;
-            match parse_identity_event(&raw) {
+            match identity_from_value(&envelope) {
                 Ok(Some(identity)) => {
                     if let Err(error) = identities.observe(identity).await {
                         tracing::error!(%error, "persist Jetstream identity update");
@@ -154,7 +167,7 @@ async fn consume(
                     continue;
                 }
             }
-            let event = match parse_jetstream(&raw) {
+            let event = match normalize_commit(&envelope) {
                 Ok(Some(e)) => e,
                 Ok(None) => continue,
                 Err(e) => {
