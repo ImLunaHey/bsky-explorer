@@ -1,602 +1,673 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
 import {
-  Activity,
-  ArrowUpRight,
-  ChevronRight,
-  Clock3,
+  ArrowRight,
+  UsersRound,
+  Repeat2,
+  ChartNoAxesCombined,
   Network,
-  RefreshCw,
-  ScanSearch,
+  Clock3,
 } from 'lucide-react'
 import { api } from './api'
+import { identityQueryOptions } from './identityQueries'
 import { IdentityLink } from './identities'
+import {
+  networks,
+  type History,
+  type Community,
+  type Kind,
+  type Pair,
+  type Period,
+} from './networks'
+import Timing from './Timing'
 import './investigations.css'
 
-type Mode = 'investigations' | 'networks' | 'automation'
-type Kind = 'follow' | 'repost'
-type Group = {
-  kind: Kind
-  members: string[]
-  targets: string[]
-  times: number[][]
-  median_spread_ms: number
-}
-type Cadence = {
-  kind: Kind
-  actor: string
-  times: number[]
-  median_ms: number
-  regular_percent: number
-  distinct: number
-}
-type Report = {
-  start: number
-  end: number
-  generated_at: number
-  samples: number
-  groups: Group[]
-  regular: Cadence[]
-  stale?: boolean
-}
-const colors = [
-  '#90d7bd',
-  '#ecb965',
-  '#b9a0f1',
-  '#77b8ef',
-  '#ec9593',
-  '#c6d981',
-  '#f396ca',
-  '#76d5dc',
-]
-const time = (ms: number) => new Date(ms).toISOString().slice(11, 19)
-const date = (s: number) =>
+const stamp = (s: number) =>
   new Date(s * 1000).toLocaleString('en-GB', {
     timeZone: 'UTC',
-    month: 'short',
     day: 'numeric',
+    month: 'short',
     hour: '2-digit',
     minute: '2-digit',
   })
-const letter = (i: number) => String.fromCharCode(65 + i)
-const seconds = (ms: number) =>
-  ms < 60000 ? (ms / 1000).toFixed(1) + 's' : (ms / 60000).toFixed(1) + 'm'
-const action = (kind: Kind) => (kind === 'follow' ? 'follows' : 'reposts')
-const title = {
-  investigations: 'Investigations',
-  networks: 'Networks',
-  automation: 'Automation',
+const clock = (s: number) => new Date(s * 1000).toISOString().slice(11, 19)
+const number = (n: number) => n.toLocaleString('en-GB')
+function sampleText(p: Period) {
+  return stamp(p.start) + ' – ' + clock(p.end).slice(0, 5) + ' UTC'
 }
-const description = {
-  investigations:
-    'Groups repeatedly acting on the same targets within two minutes of one another.',
-  networks:
-    'Explore the accounts behind each group and the targets they have in common.',
-  automation: 'Accounts that follow or repost at unusually regular intervals.',
-}
-// A single bulk action can create dozens of matching records.
-function bulk(group: Group) {
-  return group.members.some((_, i) => {
-    const ts = group.times.map((row) => row[i])
-    return Math.max(...ts) - Math.min(...ts) < 5000
+
+// Spread connected accounts together. Bound layout work for very large
+// components, always including the selected account and its closest links.
+function position(group: Community, ids: string[]) {
+  const points = ids.map((id, i) => {
+    const angle = i * 2.39996,
+      r = Math.sqrt(i / ids.length)
+    return {
+      id,
+      x: 320 + Math.cos(angle) * 280 * r,
+      y: 172 + Math.sin(angle) * 140 * r,
+    }
   })
+  const lookup = new Map(points.map((p) => [p.id, p]))
+  const edges = group.pairs.flatMap((pair) => {
+    const a = lookup.get(pair.a),
+      b = lookup.get(pair.b)
+    return a && b ? [{ a, b, pair }] : []
+  })
+  for (let iter = 0; iter < 88; iter++) {
+    const cool = 1 - iter / 100
+    for (const { a, b } of edges) {
+      const x = a.x - b.x,
+        y = a.y - b.y
+      const w = 0.052 * cool * (1 - 58 / Math.max(1, Math.hypot(x, y)))
+      a.x -= x * w
+      a.y -= y * w
+      b.x += x * w
+      b.y += y * w
+    }
+    for (let i = 0; i < points.length; i++) {
+      const a = points[i]
+      for (let j = i + 1; j < points.length; j++) {
+        const b = points[j],
+          x = a.x - b.x,
+          y = a.y - b.y,
+          d = Math.max(1, Math.hypot(x, y))
+        const force =
+          (cool * (Math.min(2.5, 82 / d / d) + Math.max(0, 25 - d) * 0.32)) / d
+        a.x += x * force
+        a.y += y * force
+        b.x -= x * force
+        b.y -= y * force
+      }
+      a.x = Math.min(618, Math.max(22, a.x + (320 - a.x) * 0.005))
+      a.y = Math.min(322, Math.max(22, a.y + (172 - a.y) * 0.011))
+    }
+  }
+
+  for (const axis of ['x', 'y'] as const) {
+    const values = points.map((p) => p[axis]),
+      min = Math.min(...values),
+      max = Math.max(...values)
+    const center = axis === 'x' ? 320 : 172
+    for (const p of points)
+      p[axis] =
+        center +
+        ((p[axis] - (min + max) / 2) * (2 * center - 56)) /
+          Math.max(40, max - min)
+  }
+  // Separate dense hubs after scaling so nearby nodes remain clickable.
+  for (let pass = 0; pass < 20; pass++)
+    for (let i = 0; i < points.length; i++) {
+      const a = points[i]
+      for (const b of points.slice(i + 1)) {
+        const dx = a.x - b.x,
+          dy = a.y - b.y,
+          d = Math.hypot(dx, dy)
+        if (d >= 20) continue
+        const push = (20 - d) / 2 / (d || 1)
+        a.x += (dx || 0.01) * push
+        b.x -= (dx || 0.01) * push
+        a.y += dy * push
+        b.y -= dy * push
+      }
+      a.x = Math.min(620, Math.max(20, a.x))
+      a.y = Math.min(324, Math.max(20, a.y))
+    }
+  return { points, edges }
 }
-function Target({ value }: { value: string }) {
-  return value.startsWith('at://') ? (
-    <Link
-      className="inline-flex items-center gap-1 text-cyan"
-      to="/records/$uri"
-      params={{ uri: value }}
-    >
-      View post <ArrowUpRight size={14} />
-    </Link>
-  ) : (
-    <IdentityLink did={value} compact />
-  )
-}
-function Timeline({
+
+function NetworkMap({
   group,
-  index,
-  select,
+  selected,
+  choose,
+  period,
 }: {
-  group: Group
-  index: number
-  select: (n: number) => void
+  group: Community
+  selected: string
+  choose: (id: string) => void
+  period?: number
 }) {
-  const start = Math.min(...group.times.flat()),
-    end = Math.max(...group.times.flat())
-  const x = (t: number) => 12 + (696 * (t - start)) / Math.max(1, end - start)
-  const y = (i: number) => 24 + i * 42
-  const height = group.members.length * 42
+  const base = useMemo(
+    () => [...new Set([...group.core.members, ...group.members])].slice(0, 140),
+    [group],
+  )
+  const extra = base.includes(selected) ? '' : selected
+  const { points, edges } = useMemo(() => {
+    const ids = extra
+      ? [
+          ...new Set([
+            extra,
+            ...group.pairs.flatMap((p) =>
+              p.a === extra ? [p.b] : p.b === extra ? [p.a] : [],
+            ),
+            ...base,
+          ]),
+        ].slice(0, 140)
+      : base
+    return position(group, ids)
+  }, [base, group, extra])
+  const active =
+    period === undefined ? null : (group.active.get(period) ?? new Set())
   return (
-    <div className="signal-viz">
-      <div className="flex gap-2">
-        <div aria-hidden="true">
-          {group.members.map((id, i) => (
-            <div
+    <div className="network-canvas">
+      <svg
+        role="group"
+        aria-label="Interactive network of repeated actions"
+        viewBox="0 0 640 344"
+      >
+        {edges.map(({ a, b, pair }) => {
+          const visible =
+            period === undefined || pair.events.some((e) => e.at === period)
+          const core = group.core.links.has(pair.key),
+            focus = a.id === selected || b.id === selected
+          return (
+            <line
+              key={pair.key}
+              x1={a.x}
+              y1={a.y}
+              x2={b.x}
+              y2={b.y}
+              stroke={core ? '#79e4bd' : focus ? '#fdca76' : '#809ba9'}
+              strokeWidth={core || focus ? 2 : 1.2}
+              opacity={visible ? (core || focus ? 0.92 : 0.42) : 0.055}
+            />
+          )
+        })}
+        {points.map(({ id, x, y }) => {
+          const core = group.core.members.includes(id),
+            focus = selected === id
+          const label = 'Account ' + (group.members.indexOf(id) + 1)
+          return (
+            <g
               key={id}
-              style={{ color: colors[i], height: 42, lineHeight: '48px' }}
+              role="button"
+              aria-pressed={focus}
+              tabIndex={0}
+              aria-label={label}
+              onClick={() => choose(id)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  choose(id)
+                }
+              }}
+              transform={'translate(' + x + ' ' + y + ')'}
+              opacity={!active || active.has(id) || focus ? 1 : 0.18}
             >
-              {letter(i)}
-            </div>
-          ))}
-        </div>
-        <svg
-          role="img"
-          aria-label="Each row shows the times one account acted on shared targets"
-          width="100%"
-          height={height}
-          viewBox={'0 0 720 ' + height}
-          preserveAspectRatio="none"
-        >
-          {[0, 1, 2, 3, 4, 5, 6].map((i) => (
-            <path
-              key={i}
-              d={'M' + (12 + i * 116) + ' 0v' + height}
-              stroke="#262d2c"
-              strokeDasharray="3 4"
-            />
-          ))}
-          {group.members.map((id, i) => (
-            <g key={id}>
-              <path d={'M0 ' + y(i) + 'h720'} stroke="#333" />
-              {group.times.map((row, j) => (
-                <rect
-                  key={j}
-                  x={x(row[i]) - 1.6}
-                  y={y(i) - 10}
-                  width={3.2}
-                  height={20}
-                  opacity={j === index ? 1 : 0.62}
-                  fill={colors[i]}
+              <title>{label}</title>
+              <circle r={9} fill="transparent" />
+              {focus && (
+                <circle
+                  r={12}
+                  stroke="#ffc97c"
+                  fill="#302820"
+                  strokeWidth={1.8}
                 />
-              ))}
+              )}
+              <circle
+                r={focus ? 6 : core ? 7 : 4.6}
+                fill={focus ? '#ffc97c' : core ? '#8ae4be' : '#8aa3b4'}
+                stroke="#101a1f"
+                strokeWidth="1.5"
+              />
             </g>
-          ))}
-          <polyline
-            points={group.times[index]
-              .map((t, i) => x(t) + ',' + y(i))
-              .join(' ')}
-            fill="none"
-            stroke="white"
-            strokeWidth={1.5}
-          />
-          {group.times[index].map((t, i) => (
-            <circle
-              key={i}
-              cx={x(t)}
-              cy={y(i)}
-              r={6}
-              stroke="white"
-              strokeWidth={2}
-              fill={colors[i]}
-            />
-          ))}
-        </svg>
+          )
+        })}
+      </svg>
+      <div className="key">
+        <span>Returning core</span>
+        <span>Other accounts</span>
+        <span>Selected</span>
       </div>
-      <div className="flex justify-between text-xs text-dim">
-        <span>{time(start)}</span>
-        <span>UTC</span>
-        <span>{time(end)}</span>
-      </div>
-      <input
-        type="range"
-        min={0}
-        max={group.targets.length - 1}
-        value={index}
-        aria-label="Highlight shared target"
-        onChange={(e) => select(+e.target.value)}
-        className="mt-4 w-full"
-      />
-    </div>
-  )
-}
-function Connections({
-  group,
-  index,
-  select,
-}: {
-  group: Group
-  index: number
-  select: (n: number) => void
-}) {
-  const [focus, setFocus] = useState<number | null>(null)
-  const start = Math.floor(index / 8) * 8
-  const nodes = group.targets.slice(start, start + 8)
-  const pos = (i: number, count: number) => 30 + ((i + 0.5) * 240) / count
-  return (
-    <div className="signal-viz">
-      <div className="flex justify-between text-xs text-dim">
-        <span>Accounts · select to isolate</span>
-        <span>Shared targets</span>
-      </div>
-      <div className="relative h-[300px]">
-        <svg
-          className="absolute inset-0"
-          width="100%"
-          height="300"
-          viewBox="0 0 600 300"
-          preserveAspectRatio="none"
-          aria-hidden="true"
-        >
-          {group.members.map((id, i) =>
-            nodes.map((t, j) => {
-              const active = focus === null || focus === i,
-                selected = start + j === index
-              return (
-                <path
-                  key={id + t}
-                  d={
-                    'M42 ' +
-                    pos(i, group.members.length) +
-                    ' C260 ' +
-                    pos(i, group.members.length) +
-                    ' 340 ' +
-                    pos(j, nodes.length) +
-                    ' 558 ' +
-                    pos(j, nodes.length)
-                  }
-                  fill="none"
-                  stroke={colors[i]}
-                  strokeOpacity={active ? (selected ? 1 : 0.36) : 0.055}
-                  strokeWidth={selected ? 2.5 : 1.3}
-                />
-              )
-            }),
-          )}
-        </svg>
-        {group.members.map((id, i) => (
-          <button
-            key={id}
-            className="map-node"
-            style={{
-              left: '7%',
-              top: pos(i, group.members.length),
-              color: colors[i],
-            }}
-            aria-pressed={focus === i}
-            aria-label={'Highlight account ' + letter(i)}
-            onClick={() => setFocus(focus === i ? null : i)}
-          >
-            {letter(i)}
-          </button>
-        ))}
-        {nodes.map((t, i) => (
-          <button
-            key={t}
-            className="map-node"
-            style={{ left: '93%', top: pos(i, nodes.length) }}
-            aria-label={'Select target ' + (start + i + 1)}
-            aria-pressed={start + i === index}
-            onClick={() => select(start + i)}
-          >
-            #{start + i + 1}
-          </button>
-        ))}
-      </div>
-      <div className="flex justify-between text-xs">
-        <button disabled={!start} onClick={() => select(start - 8)}>
-          ← Previous
-        </button>
-        <span>
-          {start + 1}–{start + nodes.length} of {group.targets.length}
-        </span>
-        <button
-          disabled={start + 8 >= group.targets.length}
-          onClick={() => select(start + 8)}
-        >
-          Next →
-        </button>
-      </div>
-    </div>
-  )
-}
-function GroupEvidence({ group, map }: { group: Group; map: boolean }) {
-  const [index, select] = useState(0)
-  const [graph, setGraph] = useState(map)
-  const times = group.times[index],
-    first = Math.min(...times)
-  return (
-    <>
-      <div className="signal-heading">
-        <div>
-          <p className="eyebrow">Shared {action(group.kind)}</p>
-          <h2>
-            {group.members.length} accounts · {group.targets.length} shared{' '}
-            {group.kind === 'follow' ? 'profiles' : 'posts'}
-          </h2>
-        </div>
-        <div className="signal-toggle">
-          <button aria-pressed={!graph} onClick={() => setGraph(false)}>
-            <Activity />
-            Timeline
-          </button>
-          <button aria-pressed={graph} onClick={() => setGraph(true)}>
-            <Network />
-            Graph
-          </button>
-        </div>
-      </div>
-      <p className="signal-copy">
-        {bulk(group) && (
-          <strong className="text-cyan">
-            Possible bulk action. At least one account acted on every shared
-            target in under five seconds.{' '}
-          </strong>
-        )}
-        The median time from the first action to the last on a shared target was{' '}
-        <strong>{seconds(group.median_spread_ms)}</strong>.{' '}
-        {graph
-          ? 'Lines connect accounts to targets, not to one another.'
-          : 'Each mark is one action. Closely timed marks can overlap. Move the slider to compare a target across accounts.'}
-      </p>
-      {graph ? (
-        <Connections group={group} index={index} select={select} />
-      ) : (
-        <Timeline group={group} index={index} select={select} />
+      {points.length < group.members.length && (
+        <small>
+          Showing {points.length} of {group.members.length} nodes. Choose any
+          account below to bring it into view.
+        </small>
       )}
-      <div className="signal-selected">
-        <span>
-          Target {index + 1} / {group.targets.length}
-        </span>
-        <Target value={group.targets[index]} />
-        <span>{seconds(Math.max(...times) - first)} apart</span>
-      </div>
-      <div className="signal-members">
-        {group.members.map((id, i) => (
-          <div key={id}>
-            <b style={{ color: colors[i] }}>{letter(i)}</b>
-            <IdentityLink compact did={id} />
-            <time>{time(times[i])} UTC</time>
-            <span>
-              {times[i] === first ? 'First' : '+' + seconds(times[i] - first)}
-            </span>
-          </div>
-        ))}
-      </div>
-      <p className="signal-note">
-        {group.kind === 'follow'
-          ? 'People using the same starter pack or follow list can produce this pattern.'
-          : 'Shared interests, news or a scheduled feed can produce similar bursts.'}{' '}
-        Compare activity across multiple targets before drawing conclusions.
-      </p>
-    </>
+    </div>
   )
 }
-function CadenceEvidence({ entry }: { entry: Cadence }) {
-  const gaps = entry.times.slice(1).map((t, i) => t - entry.times[i])
+
+function Evidence({
+  pair,
+  selected,
+  period,
+  choose,
+}: {
+  pair: Pair
+  selected: string
+  period?: number
+  choose: (id: string) => void
+}) {
+  const peer = selected === pair.a ? pair.b : pair.a
+  const events = pair.events
+    .filter((e) => period === undefined || period === e.at)
+    .sort((a, b) => b.last - a.last)
+  if (!events.length) return null
   return (
-    <>
-      <p className="eyebrow">Regular {action(entry.kind)}</p>
-      <h2 className="my-2">
-        <IdentityLink did={entry.actor} />
-      </h2>
-      <p className="signal-copy">
-        {entry.regular_percent}% of intervals fell within 10% of the median of{' '}
-        {seconds(entry.median_ms)} across {entry.distinct} distinct targets.
-      </p>
-      <div className="signal-viz">
-        <div className="flex justify-between text-xs text-dim">
-          <span>Time between actions</span>
-          <span>Median {seconds(entry.median_ms)}</span>
+    <div className="evidence">
+      <div className="peer">
+        <IdentityLink did={peer} />
+        <button onClick={() => choose(peer)}>
+          Trace links <ArrowRight size={13} />
+        </button>
+      </div>
+      {events.map((e) => {
+        const [, , author, , post] = e.example.split('/')
+        return (
+          <div className="proof" key={e.at + e.kind}>
+            <span>
+              {stamp(e.first)} – {clock(e.last)} UTC
+            </span>
+            <p>
+              Both {e.kind === 'follow' ? 'followed' : 'reposted'} the same{' '}
+              <strong>
+                {e.count} {e.kind === 'follow' ? 'accounts' : 'posts'}
+              </strong>{' '}
+              within two minutes of each other per target.
+            </p>
+            <div className="example">
+              Example {post ? 'post by' : 'profile'}{' '}
+              <IdentityLink did={author || e.example} post={post} />
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+function Member({
+  did,
+  index,
+  selected,
+  choose,
+}: {
+  did: string
+  index: number
+  selected: boolean
+  choose: () => void
+}) {
+  const { data } = useQuery(identityQueryOptions(did))
+  return (
+    <button title={did} aria-pressed={selected} onClick={choose}>
+      #{index + 1} {data?.handle ? '@' + data.handle : did.slice(-8)}
+    </button>
+  )
+}
+
+function Detail({ group, history }: { group: Community; history: History }) {
+  const { members, pairs, core } = group
+  const [selected, choose] = useState(core.members[0] ?? members[0])
+  const [period, setPeriod] = useState<number>()
+  const [limit, setLimit] = useState(5)
+  const focus = (id: string) => {
+    choose(id)
+    setLimit(5)
+  }
+  const matches = pairs
+    .filter(
+      (p) =>
+        (p.a === selected || p.b === selected) &&
+        (period === undefined || p.events.some((e) => e.at === period)),
+    )
+    .sort(
+      (a, b) => Number(core.links.has(b.key)) - Number(core.links.has(a.key)),
+    )
+  const selectedWindow = history.windows.find((w) => w.start === period)
+  const first = core.periods[0],
+    last = core.periods.at(-1)
+  const returning = core.members.length > 0
+  const appearances = history.windows.filter((w) =>
+    group.active.get(w.start)?.has(selected),
+  )
+  return (
+    <article className="detail panel">
+      <div className="intro">
+        <div className="eyebrow">
+          {returning ? 'Repeated connections' : 'Connected activity'} ·{' '}
+          {members.length} accounts
         </div>
-        <svg
-          width="100%"
-          height="172"
-          viewBox="0 0 700 172"
-          preserveAspectRatio="none"
-          role="img"
-          aria-label="Intervals relative to the median, clipped at twice the median"
-        >
-          {gaps.map((d, i) => {
-            const h = Math.min(150, (75 * d) / entry.median_ms)
+        <h2>
+          {returning
+            ? core.members.length +
+              ' accounts returned together in ' +
+              core.periods.length +
+              ' windows'
+            : members.length + ' accounts linked by repeated actions'}
+        </h2>
+        <p>
+          {returning
+            ? 'The same ' +
+              core.links.size +
+              ' links connected this group in windows starting ' +
+              stamp(first) +
+              ' and ' +
+              stamp(last!) +
+              ' UTC.'
+            : 'No connected set of three accounts repeated the same links across separate windows.'}{' '}
+          The wider network has {pairs.length} links. Some accounts are
+          connected only through others.
+        </p>
+      </div>
+      <div className="strip-block">
+        <div className="flex justify-between gap-3">
+          <strong>Six-hour windows</strong>
+          <button className="subtle" onClick={() => setPeriod(undefined)}>
+            Show all
+          </button>
+        </div>
+        <div className="periods">
+          {history.windows.map((w) => {
+            const n = group.active.get(w.start)?.size ?? 0,
+              recurring = core.periods.includes(w.start)
+            const hint =
+              sampleText(w) +
+              ' · ' +
+              (!w.minutes
+                ? 'No data'
+                : n + ' accounts' + (recurring ? ' · returning core' : ''))
             return (
-              <rect
-                key={i}
-                x={(700 * i) / gaps.length}
-                width={630 / gaps.length}
-                y={160 - h}
-                height={h}
-                fill={
-                  Math.abs(d - entry.median_ms) * 10 <= entry.median_ms
-                    ? colors[0]
-                    : colors[1]
+              <button
+                key={w.start}
+                title={hint}
+                aria-label={hint}
+                aria-pressed={period === w.start}
+                onClick={() => {
+                  setPeriod(w.start)
+                  const visible = group.active.get(w.start)
+                  if (visible && !visible.has(selected)) focus([...visible][0])
+                }}
+                className={
+                  !w.minutes ? 'gap' : recurring ? 'repeat' : n ? 'seen' : ''
                 }
               />
             )
           })}
-          <path d="M0 85H700" stroke="white" strokeDasharray="4 4" />
-        </svg>
-        <div className="flex justify-between gap-2 text-xs">
-          <span className="text-mint">Within 10%</span>
-          <span className="text-cyan">Outside 10%</span>
-          <span className="text-dim">Capped at 2×</span>
+        </div>
+        <div className="window-description">
+          {selectedWindow
+            ? sampleText(selectedWindow) +
+              ' · ' +
+              (selectedWindow.minutes
+                ? (group.active.get(selectedWindow.start)?.size ?? 0) +
+                  ' active accounts · ' +
+                  selectedWindow.minutes +
+                  ' min with follow data'
+                : 'No follow data')
+            : stamp(history.windows[0].start) +
+              ' – ' +
+              stamp(history.windows.at(-1)!.end) +
+              ' UTC'}
+        </div>
+        <div className="window-key">
+          Green = core returned · Blue = other links · Stripes = no data
         </div>
       </div>
-      <details className="mt-4">
-        <summary>Inspect {gaps.length} intervals</summary>
-        <div className="mt-2 max-h-56 overflow-auto">
-          {gaps.map((gap, i) => (
-            <div
-              key={i}
-              className="flex justify-between border-t border-line py-2 font-mono text-xs"
-            >
-              <span>
-                {time(entry.times[i])} → {time(entry.times[i + 1])} UTC
-              </span>
-              <span>{seconds(gap)}</span>
+      <NetworkMap
+        group={group}
+        selected={selected}
+        choose={focus}
+        period={period}
+      />
+      <section className="member-card">
+        {returning && (
+          <>
+            <h3>Returning accounts</h3>
+            <div className="core-picks">
+              {core.members.slice(0, 12).map((id) => (
+                <Member
+                  key={id}
+                  did={id}
+                  index={members.indexOf(id)}
+                  selected={selected === id}
+                  choose={() => focus(id)}
+                />
+              ))}
+              {core.members.length > 12 && (
+                <small>
+                  All {core.members.length} core accounts are marked in the
+                  selector below.
+                </small>
+              )}
             </div>
-          ))}
+          </>
+        )}
+        <div className="pick">
+          <label>
+            Inspect an account
+            <select value={selected} onChange={(e) => focus(e.target.value)}>
+              {members.map((m, i) => (
+                <option key={m} value={m}>
+                  #{i + 1} {core.members.includes(m) ? '· core ' : ''}·{' '}
+                  {m.slice(-8)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div>
+            <IdentityLink did={selected} />
+            <small>
+              First linked in the window starting {stamp(appearances[0].start)}{' '}
+              UTC · Active in {appearances.length}{' '}
+              {appearances.length === 1 ? 'window' : 'windows'}
+            </small>
+            <small>
+              {matches.length} direct links{' '}
+              {period === undefined ? 'in this sample' : 'in this window'}
+            </small>
+          </div>
         </div>
-      </details>
-      <p className="signal-note">
-        Consistent timing can come from scheduling tools or a feed integration.
-        This is a lead to review, not proof of a bot.
-      </p>
-    </>
+        {matches.slice(0, limit).map((p) => (
+          <Evidence
+            key={p.key}
+            pair={p}
+            selected={selected}
+            choose={focus}
+            period={period}
+          />
+        ))}
+        {matches.length > limit && (
+          <button className="more" onClick={() => setLimit(limit + 10)}>
+            Show more links
+          </button>
+        )}
+      </section>
+    </article>
   )
 }
-export default function InvestigationPage({ mode }: { mode: Mode }) {
-  const query = useQuery({
-    queryKey: ['investigations'],
-    queryFn: () => api<Report>('/api/investigations'),
-    staleTime: 600000,
-    refetchInterval: 600000,
+
+export default function InvestigationPage() {
+  const [kind, setKind] = useState<Kind | 'all'>('all')
+  const [sort, setSort] = useState<'returning' | 'largest' | 'timing'>(
+    'returning',
+  )
+  const [choice, choose] = useState('')
+  const { data, isError, refetch } = useQuery({
+    queryKey: ['networks'],
+    queryFn: () => api<History>('/api/networks'),
+    refetchInterval: (q) =>
+      (q.state.data?.windows.length ?? 0) < 28 ? 15000 : 300000,
     retry: 1,
   })
-  const [kind, setKind] = useState<Kind | 'all'>('all')
-  const [choice, setChoice] = useState(0)
-  const report = query.data,
-    automation = mode === 'automation'
-  const groups = [...(report?.groups ?? [])].sort(
-    (a, b) => Number(bulk(a)) - Number(bulk(b)),
-  )
-  const list =
-    (automation ? report?.regular : groups)?.filter(
-      (x) => kind === 'all' || x.kind === kind,
-    ) ?? []
-  const current = list[choice] ?? list[0]
+  const groups = useMemo(() => (data ? networks(data, kind) : []), [data, kind])
+  const returning = groups.filter((g) => g.core.members.length)
+  const ranked =
+    sort === 'largest'
+      ? [...groups].sort((a, b) => b.members.length - a.members.length)
+      : returning
+  const current = ranked.find((g) => g.id === choice) ?? ranked[0]
+  const coverage = data?.windows.filter((w) => w.minutes > 0).length ?? 0
   return (
     <section className="signals">
-      <div className="signal-heading">
+      <div className="heading">
         <div>
-          <p className="eyebrow">Network research</p>
-          <h1>{title[mode]}</h1>
-          <p className="signal-copy">{description[mode]}</p>
+          <p className="eyebrow">Network activity</p>
+          <h1>Who keeps acting together?</h1>
         </div>
-        {report && (
-          <div className="signal-period">
-            <span>
-              <Clock3 size={14} />
-              Archive window · UTC
-            </span>
-            {date(report.start)} – {date(report.end)}
-          </div>
+        <div className="clock">
+          <Clock3 size={15} />
+          {coverage} of {data?.capacity ?? 28} windows with data <br />
+          {data?.windows.length
+            ? 'Through ' + stamp(data.windows.at(-1)!.end) + ' UTC'
+            : 'Indexing archive'}
+        </div>
+      </div>
+      <div className="options">
+        <nav aria-label="Activity view">
+          {(
+            [
+              ['returning', 'Returning groups', Repeat2],
+              ['largest', 'Largest networks', UsersRound],
+              ['timing', 'Regular timing', ChartNoAxesCombined],
+            ] as const
+          ).map(([id, name, Icon]) => (
+            <button
+              key={id}
+              aria-pressed={sort === id}
+              onClick={() => {
+                choose('')
+                setSort(id)
+              }}
+            >
+              <Icon size={16} />
+              {name}
+            </button>
+          ))}
+        </nav>
+        {sort !== 'timing' && (
+          <select
+            aria-label="Activity type"
+            value={kind}
+            onChange={(e) => {
+              choose('')
+              setKind(e.target.value as Kind)
+            }}
+          >
+            <option value="all">All actions</option>
+            <option value="repost">Reposts</option>
+            <option value="follow">Follows</option>
+          </select>
         )}
       </div>
-      {query.isPending ? (
-        <div role="status" className="panel my-6 p-8">
-          <RefreshCw className="mb-3 motion-safe:animate-spin text-mint" />
-          Comparing activity across the latest six recorded hours…
-        </div>
-      ) : !report ? (
-        <div role="alert" className="panel my-6 p-6">
-          Activity could not be loaded.{' '}
-          <button className="text-cyan" onClick={() => query.refetch()}>
-            Retry
+      {sort === 'timing' ? (
+        <Timing />
+      ) : !data || !data.windows.length ? (
+        <p role="status" className="panel p-6">
+          {isError
+            ? 'Archive samples unavailable.'
+            : 'Building network samples…'}{' '}
+          <button className="text-mint" onClick={() => refetch()}>
+            Refresh
           </button>
-        </div>
+        </p>
       ) : (
         <>
-          {(report.stale || query.isError) && (
-            <p role="status" className="my-3 text-cyan">
-              Showing the last available report. Refresh failed.
+          {isError && (
+            <p role="alert">
+              Refresh failed. Showing the last available sample.
             </p>
           )}
-          <div className="signal-toolbar">
-            <div className="signal-toggle">
-              {(['all', 'follow', 'repost'] as const).map((k) => (
-                <button
-                  key={k}
-                  aria-pressed={kind === k}
-                  onClick={() => {
-                    setKind(k)
-                    setChoice(0)
-                  }}
-                >
-                  {k === 'all'
-                    ? 'All activity'
-                    : k === 'follow'
-                      ? 'Follows'
-                      : 'Reposts'}
-                </button>
-              ))}
-            </div>
-            <details>
-              <summary>How these leads are selected</summary>
-              <p>
-                Up to 2,500 of the most active accounts per action type with at
-                least eight actions. We examine the first 256 recorded actions
-                per account and count each target once.{' '}
-                {automation
-                  ? 'At least 30 distinct targets over five minutes, with half the intervals within 10% of the median. Showing up to 40 accounts by regularity.'
-                  : 'Groups of 3–8 accounts share at least five targets. Each target must be reached within two minutes across the group. Targets reached by more than 16 sampled accounts are excluded. We screen the 500 strongest pairs per type and show up to 30 groups per type. Possible bulk actions are listed last.'}{' '}
-                Coverage may have gaps. These patterns cannot establish intent
-                or common ownership.
-              </p>
-            </details>
+          <div className="reading">
+            <Network size={17} />
+            <span>
+              Each link means two accounts acted on at least three of the same
+              targets. A shared interest or a scheduled feed can explain this
+              pattern.
+            </span>
           </div>
           {current ? (
-            <div className="signal-grid">
-              <aside className="panel min-w-0">
-                <div className="signal-label">
-                  <ScanSearch size={16} />
-                  {list.length} {automation ? 'account' : 'group'}
-                  {list.length !== 1 ? 's' : ''} to review
+            <div className="workspace">
+              <aside className="panel">
+                <div className="list-head">
+                  {number(ranked.length)}{' '}
+                  {sort === 'largest' ? 'networks' : 'returning groups'}
                 </div>
-                <div className="signal-list scrollbar">
-                  {list.map((item, i) => (
+                <div className="groups">
+                  {ranked.map((g, i) => (
                     <button
-                      key={i}
-                      aria-pressed={item === current}
-                      onClick={() => setChoice(i)}
+                      key={g.id}
+                      aria-pressed={current.id === g.id}
+                      onClick={() => choose(g.id)}
                     >
-                      <span className="signal-number">
+                      <span className="rank">
                         {String(i + 1).padStart(2, '0')}
                       </span>
                       <span>
-                        <strong>
-                          {'members' in item
-                            ? item.members.length +
-                              ' accounts · ' +
-                              item.targets.length +
-                              ' ' +
-                              action(item.kind)
-                            : item.regular_percent +
-                              '% regular · ' +
-                              action(item.kind)}
-                        </strong>
+                        <strong>{g.members.length} accounts</strong>{' '}
                         <small>
-                          {'members' in item
-                            ? bulk(item)
-                              ? 'Possible bulk action'
-                              : seconds(item.median_spread_ms) +
-                                ' median spread'
-                            : seconds(item.median_ms) +
-                              ' median · ' +
-                              item.distinct +
-                              ' targets'}
+                          {g.core.members.length
+                            ? g.core.members.length +
+                              ' returning · ' +
+                              g.core.periods.length +
+                              ' windows'
+                            : g.pairs.length + ' links · no returning core'}
                         </small>
+                        <span className="mini" aria-hidden="true">
+                          {data.windows
+                            .filter((w) => w.minutes)
+                            .map((w) => (
+                              <i
+                                key={w.start}
+                                className={
+                                  g.core.periods.includes(w.start)
+                                    ? 'repeat'
+                                    : g.active.has(w.start)
+                                      ? 'seen'
+                                      : ''
+                                }
+                              />
+                            ))}
+                        </span>
                       </span>
-                      <ChevronRight size={16} />
                     </button>
                   ))}
                 </div>
               </aside>
-              <article
-                className="panel signal-detail"
-                key={mode + kind + choice + report.generated_at}
-              >
-                {'members' in current ? (
-                  <GroupEvidence group={current} map={mode === 'networks'} />
-                ) : (
-                  <CadenceEvidence entry={current} />
-                )}
-              </article>
+              <Detail
+                group={current}
+                history={data}
+                key={
+                  kind +
+                  current.id +
+                  data.windows.at(-1)!.start +
+                  current.members.join(',')
+                }
+              />
             </div>
           ) : (
-            <div className="panel p-8">
-              No matching leads in this sample. Try another activity type.
+            <div className="panel p-6">
+              No matching networks in the observed windows.{' '}
+              {sort === 'returning' && (
+                <button
+                  className="text-mint"
+                  onClick={() => setSort('largest')}
+                >
+                  See all networks →
+                </button>
+              )}
             </div>
           )}
-          <p className="signal-note">
-            Sampled {report.samples.toLocaleString()} account and activity
-            combinations · Generated {date(report.generated_at)} UTC ·{' '}
-            <Link to="/system" className="text-mint">
-              Check collection health
-            </Link>
-          </p>
+          <details className="method">
+            <summary>How links and returning groups are identified</summary>
+            <p>
+              Each six-hour UTC window samples up to 3,000 active accounts per
+              action type, using their first 256 follows or reposts. A pair must
+              act within two minutes on each of at least three distinct targets
+              of one type. The matches must span at least 30 seconds. We skip
+              targets seen across more than 32 sampled accounts and keep at most
+              1,000 links per type per window.
+            </p>
+            <p>
+              A network connects pairs across the observed windows. A returning
+              core is the largest connected subset of at least three accounts
+              whose same links recur in at least two windows. All actions can
+              combine follow and repost links. Windows with no recorded follow
+              traffic are skipped. Recorded minutes can still have gaps. This
+              does not establish automation, shared control or intent.
+            </p>
+          </details>
         </>
       )}
     </section>

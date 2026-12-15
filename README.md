@@ -14,64 +14,30 @@ docker compose up --build -d
 
 Open <http://localhost:3000>. Prometheus metrics are at `/metrics`; JSON endpoints are under `/api`. Set `STORAGE_ROOT` for another array mount. Do not point it at this repository. Compose passes all retention, batching, window, and ClickHouse credential settings from `.env` into the service; the storage array remains the only durable-data location.
 
-## ATProto exploration
+## Dashboard
 
-### Discovery and network analytics
+Open [Activity](http://localhost:3000/) to investigate groups of accounts. [System info](http://localhost:3000/system) shows collection health, physical capacity and storage trends. The old Explorer screens have been removed. The underlying APIs and stored data remain available.
 
-The home page lists leads from the latest six hours of archived activity. The
-window ends at the last complete minute of the archive cursor. During replay
-these times may be well behind wall time. The API caches results for ten minutes.
+- **Returning groups** ranks networks by the size of their largest repeating group. At least three accounts must be connected by the same set of links in two or more distinct windows. One account moving between unrelated groups does not qualify.
+- **Largest networks** ranks by total connected accounts across the sample. A chain of links can connect accounts that never acted together directly. A returning group can be much smaller than the surrounding network.
+- **Regular timing** compares intervals for individual accounts over the latest six hours. It shows example actions and the interval distribution. A scheduling tool, shared interests or starter packs can explain these patterns. They cannot establish automation or common ownership.
 
-- `/` compares repeated follows and reposts. Groups of 3–8 accounts acted on
-  at least five common targets within two minutes per target. The timeline and
-  slider show the individual actions. Groups with a member acting on the whole
-  set in less than five seconds appear last as possible bulk actions.
-- `/networks` connects members to shared targets. Selecting a member highlights
-  their actions. A line does not imply a relationship between two members.
-- `/automation` shows regular intervals across at least 30 distinct targets
-  spanning five minutes or more. At least half the intervals must be within 10%
-  of the median, which must be at least a second.
-- `/system` shows collection health, physical capacity and storage trends.
+Select a window to highlight active links. Pick an account to see when it first appeared in this sample, how many windows it appeared in and which targets it shared with neighbours. Use **Trace links** to move between accounts. The graph draws up to 140 accounts at once. The selector includes the entire network.
 
-`GET /api/investigations` screens up to 2,500 active accounts per type with at
-least eight actions, using their first 256 records and one action per target.
-The group screen skips targets shared by over 16 sampled accounts and considers
-up to 500 pairs per type. Popularity, scheduling tools and starter packs can
-explain matches. This sample cannot establish automation or common ownership.
+### Sampling and coverage
 
-- `/discover` shows music, writing, films, upcoming events, saved links,
-  stream announcements and game activity.
-- `/explore?topic=writing` (also music, films, events, bookmarks, streams, games)
-  lets visitors follow an interest, with readable cards and author links.
-- `/apps` is a curated guide with official destinations, examples and descriptions.
-  Standard.site is explicitly a shared publishing format, not one app. Activity
-  counts describe records using associated formats, not verified app users.
-- `/stories/<encoded-at-uri>` provides readable previews and original-source actions.
-  Standard publication references resolve from retained records only. No arbitrary
-  remote page fetches or HTML rendering are introduced. Film catalog links use supplied
-  IMDb/TMDB identifiers; saves and watched-film actions are not conflated.
-- `/music` defaults to distinct listeners; switching to plays ranks the full candidate
-  population separately. `/music/<entity-id>` shows song/album/artist listening history,
-  source listening links and coverage. Recently shared details are retained for up to
-  seven days (bounded to 1,000 previous entries plus current selections).
-- Profiles open on Overview: audience/activity charts and cross-app highlights.
-  Audience, Activity, Posts, Writing, Listening, and Apps are first-class tabs.
-  Investigations remain under research details.
-- Search includes matches from current discovery selections and weekly music picks,
-  alongside existing people/post search; it does not claim to index every song or article.
+`GET /api/networks` serves up to 28 six-hour UTC windows ending at the archive cursor. The newest window can be partial. During replay the cursor can lag behind wall time. Stripes mark windows without recorded follow traffic, which the detector skips. Even a populated window can have missing minutes. An absent link does not prove inactivity.
 
-`/network` retains the previous network statistics view. `/advanced` groups
-research tools, experimental connection graphs and investigations. `/admin` groups operational tools.
-**This is navigation separation, not authentication.** Existing administrative APIs
-retain their current access model; do not expose this installation publicly without
-an appropriate authorization boundary.
+For follows and reposts separately, each window samples up to 3,000 accounts with at least five actions and takes their first 256 actions. Each target counts once per account. Targets shared by more than 32 sampled accounts are excluded. A link requires three or more shared targets with the two actions on each target within two minutes of each other. Matches must span at least 30 seconds. The detector retains up to 1,000 links per action type per window. All actions combines both kinds of links by account pair. Filter by type to require the same kind of activity across windows.
 
-### Profile audience and activity history
+`GET /api/investigations` provides the regular timing sample. It checks at least 30 distinct targets spanning five minutes or more. At least half the intervals must fall within 10% of a median of at least one second.
+
+### Retained analytics APIs
 
 `GET /api/accounts/{did}/history?days=1|7|30` returns 24 hourly or 7/30 daily
-UTC-aligned buckets including the current partial bucket. Charts distinguish gained
+UTC-aligned buckets including the current partial bucket. The results distinguish gained
 follows, target-resolved losses, observed net, outgoing follows/unfollows, authored
-activity and incoming engagement. Exact values are available in accessible tables.
+activity and incoming engagement.
 Zero means no retained events, not proven inactivity. This is **not follower-total
 history**: target-less incoming unfollows cannot be attributed. Imported snapshots
 and updates are excluded; distinct event IDs prevent replay/backfill overlap from
@@ -84,7 +50,7 @@ publishing historical charts. It indexes the last 31 days with two threads and a
 1 GB memory budget; concurrent overlap is intentionally deduplicated at query time.
 The collector needs no restart. Re-running the backfill is logically safe but adds
 duplicate physical rows; it is not a periodic job. History queries have a five-second,
-two-thread, 500 MB budget, and the browser caches each account/window for one minute.
+two-thread, 500 MB budget.
 The index stores scalar event metadata only, never raw records or media.
 
 `GET /api/discover` reads a persisted selection built by the independent enrichment
@@ -93,32 +59,9 @@ event timestamps, then selects at most 30 items, with a maximum of three per aut
 Article/link source URLs are deduplicated when available. Drafts, explicit private or
 unlisted content, past/cancelled/opted-out events and future-dated writing are skipped.
 Events cover the next 90 days among those recently observed; this is not an exhaustive
-calendar. Film cards preserve action semantics; stream announcements never imply
-verified live status. Payloads are fetched only after candidate identifiers are selected,
-with one query thread, 500 MB memory and a 30-second limit per topic. Failures retain
-the previous complete selection. Discovery and music independently keep last-good data.
+calendar.
 
-App descriptions are checked against their official sites: [Teal](https://teal.fm),
-[Rocksky](https://rocksky.app), [WhiteWind](https://whtwnd.com/whtwnd.com/3kutsnrkgvk2o),
-[Currents](https://currents.is), [Streamplace](https://stream.place/docs/guides/start-streaming/quick-start/),
-[Popfeed](https://popfeed.social) and [Standard.site](https://standard.site).
-
-### Enriched collections and music charts
-
-`/collections` groups observed collections by category and renders schema-aware
-cards for Teal/Rocksky music, Standard documents, Currents saves, Streamplace,
-calendar events, Popfeed films, Podping, sensor batches, weather, flights and
-Puzzmo streaks. Unknown schemas keep a text/field preview and raw record inspector.
-Recent collection browsing is limited to 30 records observed in the last 24 hours.
-External links are HTTP(S)-only; record text is never rendered as HTML. Cards do
-not resolve arbitrary schema URLs or infer measurement units. Album covers and
-film posters use retained artwork URLs on recognized HTTPS image hosts. The
-browser loads them lazily without a referrer; missing/failed images have a fixed-size
-placeholder. No image proxy or blob download is added to the collector. Song and
-album chart snapshots retain available cover URLs; artist charts do not mislabel
-album covers as artist portraits. Teal-only records commonly have no cover URL.
-
-`/music` and `GET /api/music?window=24h` (`1h`, `24h`, `7d`) expose top-30 songs,
+`GET /api/music?window=24h` (`1h`, `24h`, `7d`) exposes top-30 songs,
 artists and albums, exact observed play/listener counts and listening activity.
 Sources are `fm.teal.feed.play`, legacy `fm.teal.alpha.feed.play`, and
 `app.rocksky.scrobble`. Catalog songs and now-playing statuses are not listens.
@@ -140,7 +83,7 @@ Charts are retained snapshots, not complete or independently verified network
 statistics. A serial worker refreshes every five minutes (one ClickHouse thread,
 90-second query budget, 750 MB query memory, 500,000 record ceiling). On failure
 or budget exhaustion it keeps the previous result instead of publishing a partial
-ranking. The UI warns after 30 minutes without a completed refresh. HTTP requests
+ranking. HTTP requests
 read only persisted snapshots; they never trigger archive aggregation.
 
 For an existing split deployment, build the runtime image and start **only** the
@@ -153,17 +96,7 @@ ENRICHMENT_IMAGE=bsky-explorer-api:enriched docker compose -p bsky-explorer up -
 The worker has no archive mount and does not touch ingestion cursors or queues.
 Do not recreate the existing ClickHouse or ingester to deploy enrichment. For a
 one-shot refresh, use `ENRICHMENT_ONCE=1 cargo run --bin enrich_collections` with
-the database environment configured. Test adapters with `cd frontend && npm test`
-(Node 22.18+); Rust tests include an opt-in isolated ClickHouse integration test.
-
-### Activity overview
-
-The advanced `/network` page explores observed public ATProto activity across the last hour, 24 hours,
-or seven days. A shared time range controls active accounts, published posts, replies,
-activity history, rising posts and conversations, languages, and shared domains.
-Every metric comes from retained ClickHouse events, independently of the bounded
-in-memory firehose buffer. Operations and investigations are grouped separately;
-the former network dashboard remains available at `/system/network`.
+the database environment configured.
 
 `GET /api/overview?window=1h` (also `24h` and `7d`) returns one consistent,
 half-open event-time window and an equal-length preceding comparison window.
@@ -174,32 +107,7 @@ reply counts and interaction graphs are explicitly Bluesky-specific. These are n
 platform membership counts. Backfilled records use historical timestamps and can
 change past results. Multilingual posts count in each declared language.
 
-Rankings compare a bounded candidate set: the approximate 1,000 most active targets
-in each comparison period, then rank positive interaction growth among that union.
-Conversation rankings require at least two replying accounts. This is not an
-exhaustive ranking of every thread. Post previews come from the comparison windows;
-older roots remain clickable even when their text is unavailable in the overview.
-Record drilldowns show available history, not time-filtered dashboard totals.
-
-Ranking distinct counts use precision-14 sketches (roughly 0.8% typical relative
-error), keeping thousands of candidate aggregation states within the worker memory
-budget. They are estimates, not exact engagement counts.
-
-Queries have memory, thread, and execution limits. A serial background worker
-refreshes persisted snapshots (target intervals: 60/300/900 seconds; actual refresh
-can be later under load). HTTP requests read only small saved responses. Last-good
-snapshots survive restarts and failed refreshes; displayed window end is their
-measurement time, not the current time. Dataset coverage refreshes every 30 minutes.
-Cold installations return an explicit preparing response until snapshots exist.
-These are precomputed responses, not incremental aggregation tables. Empty chart buckets mean no retained
-activity, not verified network inactivity. Coverage and ingestion status remain
-visible, and the connection indicator reads actual Jetstream state.
-
-`/collections` browses the retained collection inventory and recent records, including
-non-Bluesky schemas. Generic `/records/<encoded-at-uri>` pages show sanitized retained
-JSON. Account pages open on cross-app highlights; repository inventory is a technical
-view. Text/domain/collection search covers the last 24 hours; exact IDs
-search retained history. No claim of complete network coverage is made.
+Overview rankings use bounded candidate sets and precision-14 sketches for approximate distinct counts. HTTP requests read persisted snapshots. If a refresh fails, the previous snapshot remains available.
 
 ## Independent deployments
 
