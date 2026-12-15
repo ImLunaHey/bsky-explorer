@@ -137,6 +137,24 @@ async fn main() -> Result<()> {
             identities.clone(),
         ));
     }
+    // Keep directory walks off the writer, HTTP requests and startup path.
+    let archive_baseline = std::sync::Arc::new(std::sync::OnceLock::new());
+    let initial_size = archive_baseline.clone();
+    let archive_dir = cfg.data_dir.clone();
+    let gauge = metrics.archive_bytes.clone();
+    tokio::spawn(async move {
+        loop {
+            let dir = archive_dir.clone();
+            match tokio::task::spawn_blocking(move || Archive::total_size(dir)).await {
+                Ok(bytes) => {
+                    initial_size.get_or_init(|| bytes);
+                    gauge.set(bytes as i64);
+                }
+                Err(error) => tracing::warn!(%error, "archive size scan failed"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        }
+    });
     let state = AppState {
         ingester_url,
         analysis: analysis.clone(),
@@ -146,7 +164,8 @@ async fn main() -> Result<()> {
         web_dist_dir: cfg.web_dist_dir.clone(),
         growth_baseline: GrowthBaseline {
             measured_at: std::time::Instant::now(),
-            bytes: Archive::total_size(&cfg.data_dir) + storage.bytes().await.unwrap_or(0),
+            archive_bytes: archive_baseline,
+            bytes: storage.bytes().await.unwrap_or(0),
         },
         storage_budget_bytes: cfg.effective_storage_budget_bytes(),
         system_history: Default::default(),

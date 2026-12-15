@@ -95,7 +95,24 @@ impl Storage {
             .with_option("max_memory_usage", "250000000");
         // Limit the ordered physical read before grouping: grouping the entire
         // backlog first defeats the batch budget and exhausts memory at scale.
-        let rows=client.query("SELECT time_us,event_id,toUnixTimestamp64Milli(any(timestamp)) AS timestamp_ms,any(actor_did) AS actor_did,any(at_uri) AS at_uri FROM (SELECT * FROM follow_deletions WHERE (time_us,event_id)>(?,?) ORDER BY time_us,event_id LIMIT 500) GROUP BY time_us,event_id ORDER BY time_us,event_id").bind(cursor.time_us).bind(&cursor.event_id).fetch_all::<Deletion>().await?;
+        // ClickHouse 25.8 cannot prune the primary index for the tuple alone.
+        // Keep the time bound inclusive: a later event can share the cursor's time.
+        let rows = client
+            .query(
+                "SELECT time_us, event_id, toUnixTimestamp64Milli(any(timestamp)) AS timestamp_ms,
+                        any(actor_did) AS actor_did, any(at_uri) AS at_uri
+                 FROM (
+                     SELECT * FROM follow_deletions
+                     WHERE time_us >= ? AND (time_us, event_id) > (?, ?)
+                     ORDER BY time_us, event_id LIMIT 500
+                 )
+                 GROUP BY time_us, event_id ORDER BY time_us, event_id",
+            )
+            .bind(cursor.time_us)
+            .bind(cursor.time_us)
+            .bind(&cursor.event_id)
+            .fetch_all::<Deletion>()
+            .await?;
         let Some(last) = rows.last() else {
             return Ok((Cursor::default(), 0));
         };
@@ -273,6 +290,21 @@ mod tests {
                 .1,
             2
         );
+        // Both deletions have the same timestamp. A cursor on the first
+        // must still advance to the second, even after attribution.
+        let (next, repaired) = storage
+            .repair_follow_batch(&Cursor {
+                time_us: now + 1,
+                event_id: "0d".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (next.time_us, next.event_id.as_str(), repaired),
+            (now + 1, "1d", 0)
+        );
+        let (end, repaired) = storage.repair_follow_batch(&next).await.unwrap();
+        assert_eq!((end.time_us, repaired), (0, 0));
         let h = storage.profile_history("did:plc:target", 1).await.unwrap();
         assert_eq!(h.buckets.iter().map(|r| r.lost).sum::<u64>(), 2);
         let actor = storage.profile_history("did:plc:actor", 1).await.unwrap();

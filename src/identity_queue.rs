@@ -99,9 +99,6 @@ impl IdentityQueue {
         )?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS identity_cache(did TEXT PRIMARY KEY, record TEXT NOT NULL, observed_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS identity_progress(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS identity_outbox(did TEXT PRIMARY KEY,record TEXT NOT NULL);")?;
-        // Legacy omitted-handle events were incorrectly stored as invalidations.
-        // Discard only those derived entries; source/history rows remain intact.
-        db.execute("DELETE FROM identity_cache WHERE json_extract(record,'$.source')='jetstream' AND json_extract(record,'$.handle') IS NULL",[])?;
         db.execute_batch("CREATE INDEX IF NOT EXISTS identity_jobs_status_updated ON identity_jobs(status,updated_at DESC); CREATE INDEX IF NOT EXISTS identity_jobs_did ON identity_jobs(did); CREATE INDEX IF NOT EXISTS identity_jobs_handle ON identity_jobs(handle);")?;
         import_json(&root, &mut db)?;
         recover_expired(&mut db, Utc::now())?;
@@ -111,6 +108,10 @@ impl IdentityQueue {
             negative_ttl,
         })
     }
+    pub(crate) fn backlog_at_least(&self, limit: usize) -> Result<bool> {
+        active_at_least(&self.db.lock(), limit)
+    }
+
     pub fn enqueue(&self, did: &str) -> Result<IdentityJob> {
         self.enqueue_priority(did, true)
     }
@@ -129,13 +130,8 @@ impl IdentityQueue {
             tx.commit()?;
             return Ok(j);
         }
-        let active: i64 = tx.query_row(
-            "SELECT count(*) FROM identity_jobs WHERE status IN ('queued','running','retrying')",
-            [],
-            |r| r.get(0),
-        )?;
         anyhow::ensure!(
-            active < self.capacity as i64,
+            !active_at_least(&tx, self.capacity)?,
             "identity queue capacity reached; retained history was not pruned"
         );
         let j = IdentityJob {
@@ -165,18 +161,7 @@ impl IdentityQueue {
     }
 
     pub fn cached_identity(&self, did: &str) -> Result<Option<crate::identity::IdentityRecord>> {
-        let value: Option<String> = self
-            .db
-            .lock()
-            .query_row(
-                "SELECT record FROM identity_cache WHERE did=?1",
-                [did],
-                |r| r.get(0),
-            )
-            .optional()?;
-        value
-            .map(|v| serde_json::from_str(&v).map_err(Into::into))
-            .transpose()
+        cached_record(&self.db.lock(), did)
     }
 
     pub fn store_identity(
@@ -198,15 +183,7 @@ impl IdentityQueue {
     ) -> Result<crate::identity::IdentityRecord> {
         let mut db = self.db.lock();
         let tx = db.transaction()?;
-        let previous: Option<String> = tx
-            .query_row(
-                "SELECT record FROM identity_cache WHERE did=?1",
-                [&record.did],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(value) = previous {
-            let old: crate::identity::IdentityRecord = serde_json::from_str(&value)?;
+        if let Some(old) = cached_record(&tx, &record.did)? {
             // A remote lookup is only ever allowed to fill an absent mapping.
             // Even a delayed, older-timestamp event beats an in-flight lookup.
             if record.source.starts_with("identity_worker") && old.source.starts_with("jetstream") {
@@ -471,6 +448,33 @@ fn query_jobs(db: &Connection, sql: &str, paging: (i64, i64)) -> Result<Vec<Iden
     Ok(q.query_map(params![paging.0, paging.1], row_job)?
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
+// Use the status index and stop as soon as the caller's threshold is reached.
+fn active_at_least(db: &Connection, limit: usize) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT count(*) >= ?1 FROM (
+            SELECT 1 FROM identity_jobs
+            WHERE status IN ('queued','running','retrying') LIMIT ?1
+        )",
+        [limit],
+        |row| row.get(0),
+    )?)
+}
+
+fn cached_record(db: &Connection, did: &str) -> Result<Option<crate::identity::IdentityRecord>> {
+    let value: Option<String> = db
+        .query_row(
+            "SELECT record FROM identity_cache WHERE did=?1",
+            [did],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // Ignore legacy omitted handles on lookup instead of scanning every record at startup.
+    // Explicit jetstream_invalid events still take precedence over remote lookups.
+    let record: Option<crate::identity::IdentityRecord> =
+        value.as_deref().map(serde_json::from_str).transpose()?;
+    Ok(record.filter(|r| r.source != "jetstream" || r.handle.is_some()))
+}
+
 fn get_did(db: &Connection, did: &str) -> Result<Option<IdentityJob>> {
     Ok(db.query_row("SELECT id,did,status,created_at,updated_at,next_attempt_at,attempts,max_attempts,last_error,lease_token,lease_until,started_at,completed_at,duration_ms,handle FROM identity_jobs WHERE did=?1",[did],row_job).optional()?)
 }
@@ -967,6 +971,14 @@ mod tests {
         drop(q);
         let q = IdentityQueue::open(d.path().into(), 100, Duration::hours(24)).unwrap();
         assert!(q.cached_identity(&old.did).unwrap().is_none());
+        let replacement = crate::identity::IdentityRecord {
+            source: "identity_worker".into(),
+            handle: Some("old.test".into()),
+            observed_at: old.observed_at - Duration::seconds(1),
+            ..old.clone()
+        };
+        assert_eq!(q.store_remote_identity(&replacement).unwrap(), replacement);
+        assert_eq!(q.cached_identity(&old.did).unwrap(), Some(replacement));
         q.enqueue(&old.did).unwrap();
         let job = q.claim().unwrap().unwrap();
         q.finish(
@@ -1071,6 +1083,35 @@ mod tests {
                 .exists()
         );
     }
+    #[test]
+    fn discovery_counts_only_active_jobs_up_to_threshold() {
+        let d = tempdir().unwrap();
+        let q = IdentityQueue::open(d.path().into(), 100, Duration::seconds(1)).unwrap();
+        for (i, status) in [
+            "queued",
+            "running",
+            "retrying",
+            "resolved",
+            "negative",
+            "dead_letter",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let did = format!("did:plc:test{i}");
+            q.enqueue(&did).unwrap();
+            q.db.lock()
+                .execute(
+                    "UPDATE identity_jobs SET status=?1 WHERE did=?2",
+                    params![status, did],
+                )
+                .unwrap();
+        }
+        assert!(q.backlog_at_least(2).unwrap());
+        assert!(q.backlog_at_least(3).unwrap());
+        assert!(!q.backlog_at_least(4).unwrap());
+    }
+
     #[test]
     fn capacity_counts_only_active() {
         let d = tempdir().unwrap();

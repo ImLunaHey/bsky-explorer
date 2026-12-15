@@ -199,6 +199,12 @@ Production Compose runs five application services:
 - `identity`: persistent display-handle cache, event updates and rate-limited
   resolution of missing handles. No published host port.
 
+The collector allows 20 seconds for a Jetstream handshake and 60 seconds
+between data frames while waiting on the socket. On disconnect it drains the
+archive queue and checkpoints before reconnecting from the saved cursor.
+Upstream replay can expire during long outages. The archive size gauge samples
+in the background every five minutes and reads zero until the first scan finishes.
+
 The Rust services share ClickHouse. Only the ingester writes stream segments and
 checkpoints; only the identity service opens its SQLite cache/queue. Backfill queue
 controls still need write access from the API. Keep archive-backed services on the
@@ -298,7 +304,7 @@ ClickHouse uses monthly `MergeTree` partitions, time/kind/actor ordering, Zstd t
 - `GET /api/system/history` — bounded 15-second samples for 24-hour dashboard charts (process-local; resets on restart)
 - `GET /metrics` — Prometheus exposition
 - `GET /healthz` — process liveness
-- `GET /readyz` — readiness, including a ClickHouse query
+- `GET /readyz` — readiness, including a ClickHouse query. Collector roles also require an archive checkpoint and a successful event insert within the last two minutes
 
 Scores describe observed evidence (`automation`, coordination, shared-target, timing, and content similarity); they do not label accounts as bots. Cluster evidence includes participants, timing, shared targets, URLs/domains, and sample event IDs.
 
