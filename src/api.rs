@@ -1,6 +1,5 @@
 use crate::{
     analysis::Analyzer,
-    archive::Archive,
     identity::{IdentityRecord, IdentityService},
     metrics::Metrics,
     storage::Storage,
@@ -35,6 +34,7 @@ use tower_http::{
 };
 #[derive(Clone)]
 pub struct GrowthBaseline {
+    pub archive_bytes: Arc<OnceLock<u64>>,
     pub measured_at: Instant,
     pub bytes: u64,
 }
@@ -258,15 +258,18 @@ async fn health() -> &'static str {
     "ok"
 }
 async fn ready(State(s): State<AppState>) -> impl IntoResponse {
+    if s.ingester_url.is_none() && !s.metrics.ingest_ready() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Waiting for archive and event writes",
+        );
+    }
     match s.storage.ping().await {
         Ok(()) => (StatusCode::OK, "ready"),
         Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "ClickHouse unavailable"),
     }
 }
 async fn metrics(State(s): State<AppState>) -> String {
-    s.metrics
-        .archive_bytes
-        .set(Archive::total_size(&s.archive_dir) as i64);
     if let Ok(bytes) = s.storage.bytes().await {
         s.metrics.clickhouse_bytes.set(bytes as i64);
     }
@@ -2787,14 +2790,23 @@ async fn coverage(
 }
 
 async fn storage(State(s): State<AppState>) -> Json<StorageStats> {
-    let raw = Archive::total_size(&s.archive_dir);
+    let raw = s.metrics.archive_bytes.get() as u64;
     let ch = s.storage.bytes().await.unwrap_or(0);
     let derived = s.storage.table_bytes(Some("detections")).await.unwrap_or(0);
     s.metrics.clickhouse_bytes.set(ch as i64);
     let elapsed_hours = s.growth_baseline.measured_at.elapsed().as_secs_f64() / 3600.0;
     let current = raw.saturating_add(ch);
     let hourly = if elapsed_hours > 0.0 {
-        current.saturating_sub(s.growth_baseline.bytes) as f64 / elapsed_hours
+        current.saturating_sub(
+            s.growth_baseline.bytes.saturating_add(
+                s.growth_baseline
+                    .archive_bytes
+                    .get()
+                    .copied()
+                    .unwrap_or(raw),
+            ),
+        ) as f64
+            / elapsed_hours
     } else {
         0.0
     };

@@ -1,10 +1,16 @@
 use crate::model::EventKind;
 use anyhow::Result;
+use parking_lot::Mutex;
 use prometheus::{Encoder, IntCounterVec, IntGauge, Registry, TextEncoder};
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone)]
 pub struct Metrics {
+    last_insert: Arc<Mutex<Option<Instant>>>,
+    last_checkpoint: Arc<Mutex<Option<Instant>>>,
     pub registry: Registry,
     events: IntCounterVec,
     pub connected: IntGauge,
@@ -42,6 +48,8 @@ impl Metrics {
         registry.register(Box::new(hot_detail_events.clone()))?;
         registry.register(Box::new(jetstream_lag_milliseconds.clone()))?;
         Ok(Arc::new(Self {
+            last_insert: Default::default(),
+            last_checkpoint: Default::default(),
             registry,
             events,
             connected,
@@ -50,6 +58,17 @@ impl Metrics {
             hot_detail_events,
             jetstream_lag_milliseconds,
         }))
+    }
+    pub(crate) fn record_insert(&self) {
+        *self.last_insert.lock() = Some(Instant::now());
+    }
+    pub(crate) fn record_checkpoint(&self) {
+        *self.last_checkpoint.lock() = Some(Instant::now());
+    }
+    pub(crate) fn ingest_ready(&self) -> bool {
+        let recent = |at: Instant| at.elapsed() < Duration::from_secs(120);
+        self.last_insert.lock().is_some_and(recent)
+            && self.last_checkpoint.lock().is_some_and(recent)
     }
     pub fn event(&self, k: &EventKind) {
         self.events.with_label_values(&[k.as_str()]).inc()
@@ -60,5 +79,21 @@ impl Metrics {
             .encode(&self.registry.gather(), &mut out)
             .unwrap();
         String::from_utf8(out).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn readiness_requires_recent_archive_and_database_writes() {
+        let m = Metrics::new().unwrap();
+        assert!(!m.ingest_ready());
+        m.record_insert();
+        assert!(!m.ingest_ready());
+        m.record_checkpoint();
+        assert!(m.ingest_ready());
+        *m.last_insert.lock() = Some(Instant::now() - Duration::from_secs(121));
+        assert!(!m.ingest_ready());
     }
 }
